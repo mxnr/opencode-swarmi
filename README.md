@@ -157,6 +157,15 @@ The TUI part adds:
 
 Colours use semantic theme tokens (`text.feedback.success/error/warning/info`, `text.faint`, `text.base`) so the strip follows the active theme. Emoji keep their own colours in the terminal; the status glyph next to each robot carries the semantic colour.
 
+<p align="center">
+  <img src="docs/tui-session.png" alt="OpenCode TUI session with the Swarmi sidebar section and the robot footer strip" width="860" />
+</p>
+
+<p align="center">
+  <img src="docs/tui-footer.png" alt="Swarmi footer strip: one robot per reviewer with coloured status glyphs" width="560" />
+  <img src="docs/tui-sidebar.png" alt="Swarmi sidebar section: status, approve/block counts and one row per reviewer" width="250" />
+</p>
+
 ## Desktop
 
 The experimental GUI part (`gui/plugin.toml`, contract `1.22`) adds:
