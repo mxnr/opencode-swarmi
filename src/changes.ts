@@ -124,6 +124,7 @@ export const CREDENTIAL_READ_PATTERNS = [
   "**/.config/gcloud/*",
   "**/.local/share/opencode/*",
   "**/.git/config",
+  "**/.git/**",
 ]
 
 /**
@@ -136,6 +137,11 @@ export function isCredentialPath(filePath: string): boolean {
   const base = norm.split("/").pop() ?? norm
   const lower = base.toLowerCase()
   const lowerPath = norm.toLowerCase()
+  // Sensitive directories always win, even for files named like documentation examples.
+  if (/(^|\/)(\.ssh|\.aws|\.gnupg|\.kube|\.git)(\/|$)/.test(lowerPath)) return true
+  if (/(^|\/)\.docker\/config\.json$/.test(lowerPath)) return true
+  if (/(^|\/)\.config\/(gh|gcloud)\//.test(lowerPath)) return true
+  if (/(^|\/)\.local\/share\/opencode\//.test(lowerPath)) return true
   if (lower === ".env.example" || lower.endsWith(".env.example")) return false
   // .env, .env.local, .env.production, prod.env, app.env.local, .envrc — anything with an env-file name.
   if (
@@ -159,10 +165,6 @@ export function isCredentialPath(filePath: string): boolean {
   ) {
     return true
   }
-  if (/(^|\/)(\.ssh|\.aws|\.gnupg|\.kube|\.git)(\/|$)/.test(lowerPath)) return true
-  if (/(^|\/)\.docker\/config\.json$/.test(lowerPath)) return true
-  if (/(^|\/)\.config\/(gh|gcloud)\//.test(lowerPath)) return true
-  if (/(^|\/)\.local\/share\/opencode\//.test(lowerPath)) return true
   return false
 }
 

@@ -58,9 +58,12 @@ export function reviewerPermissions(
       { action: "read", resource: `${root}/*`, effect: "allow" as const },
     ]),
     ...CREDENTIAL_PERMISSION_PATTERNS.map((resource) => ({ action: "read", resource, effect: "deny" as const })),
-    // .env.example is documentation; its allow rule sits before the symlink denies so a symlink with that name stays blocked.
-    { action: "read", resource: "*.env.example", effect: "allow" as const },
-    { action: "read", resource: "**/*.env.example", effect: "allow" as const },
+    // .env.example is documentation; the allow rules are root-scoped and sit before the symlink denies
+    // so a symlink with that name (or a file outside the repo) stays blocked.
+    ...[...roots].flatMap((root) => [
+      { action: "read", resource: `${root}/*.env.example`, effect: "allow" as const },
+      { action: "read", resource: `${root}/**/*.env.example`, effect: "allow" as const },
+    ]),
     // Symlinks can point at files outside the repo or at credential files; deny every one by path
     // (and anything beneath it). These rules come last so nothing re-allows them. Both the literal
     // path and a glob-escaped form are emitted in case the host matcher treats metacharacters specially.
@@ -387,6 +390,8 @@ export class SwarmiEngine {
           if (agent) agent.status = "working"
         }
         await this.publish()
+        // publish() yields; re-check so a dispose during it never starts a new wave.
+        if (this.disposed) throw new Error("swarmi: plugin shut down during the review")
         const waveResults = await Promise.all(
           wave.map(async (id) => {
             const agent = agentByID.get(id)!

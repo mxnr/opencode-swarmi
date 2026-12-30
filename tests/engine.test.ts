@@ -152,6 +152,9 @@ test("a passing review embeds the diff, keeps reviewers shell-less and cleans se
     assert.equal(outcome.state.approve, 2)
     assert.equal(outcome.state.total, 2)
     assert.match(outcome.summary, /SWARMI REVIEW · mode=only · PASS/)
+    // The finished run is persisted so a reloaded engine serves the same state.
+    assert.equal((env.store.get(STATE_KEY) as RunState).status, "passed")
+    assert.equal((env.store.get(STATE_KEY) as RunState).approve, 2)
     assert.equal(env.created.length, 2)
     assert.deepEqual(env.removed.sort(), env.created.map((c) => c.id).sort())
     for (const { id, args } of env.created) {
@@ -168,8 +171,12 @@ test("a passing review embeds the diff, keeps reviewers shell-less and cleans se
       const denyEnv = readRules.findIndex((p) => p.resource === "*.env" && p.effect === "deny")
       const allowRepo = readRules.findIndex((p) => p.effect === "allow" && p.resource.endsWith("/**"))
       assert.ok(denyEnv > allowRepo, "credential deny must come after the repo allow")
-      assert.ok(readRules.some((p) => p.action === "read" && p.resource === "*.env.example" && p.effect === "allow"))
-      assert.ok(readRules.some((p) => p.action === "read" && p.resource === "**/*.env.example" && p.effect === "allow"))
+      assert.ok(
+        readRules.some(
+          (p) => p.action === "read" && p.effect === "allow" && p.resource.includes("swarmi-engine-") && p.resource.endsWith("/*.env.example"),
+        ),
+      )
+      assert.equal(readRules.some((p) => p.effect === "allow" && p.resource === "*.env.example"), false)
       const prompt = env.prompts.get(id)!
       assert.match(prompt, /## Change set under review/)
       assert.match(prompt, /git diff HEAD/)

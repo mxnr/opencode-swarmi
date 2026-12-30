@@ -25,6 +25,9 @@ test("isCredentialPath flags secret files and keeps .env.example", () => {
   for (const p of ["src/index.ts", "src/environment.ts", ".env.example", "config/.env.example", "docs/key.md", "keys/keystore.txt"]) {
     assert.equal(isCredentialPath(p), false, p)
   }
+  for (const p of [".ssh/.env.example", ".config/gh/.env.example", ".git/config.worktree"]) {
+    assert.equal(isCredentialPath(p), true, p)
+  }
 })
 
 test("unborn HEAD: diff against the empty tree includes staged and unstaged edits", async () => {
