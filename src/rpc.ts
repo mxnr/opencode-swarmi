@@ -20,6 +20,16 @@ export const SwarmiRpc = Rpc.define({
   methods: {
     getState: { input: empty, output: textOut("state") },
     getConfig: { input: empty, output: textOut("config") },
+    listPresets: { input: empty, output: textOut("presets") },
+    applyPreset: {
+      input: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      output: textOut("config"),
+    },
     setConfig: {
       input: {
         type: "object",

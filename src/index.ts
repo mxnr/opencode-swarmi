@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin"
-import { applyConfigPatch, loadConfig } from "./config.ts"
+import { applyConfigPatch, loadConfig, loadOverlay, saveOverlay } from "./config.ts"
+import { buildPresetOverlay, listPresets } from "./presets.ts"
 import { SwarmiEngine } from "./engine.ts"
 import { SwarmiRpc } from "./rpc.ts"
 import { buildOrchestratorPrompt } from "./workflow.ts"
@@ -10,7 +11,7 @@ const REVIEW_TOOL_INPUT = {
     mode: {
       type: "string",
       enum: ["core", "full", "only"],
-      description: 'Which reviewers to run: "core" (fast 4), "full" (all enabled), or "only" (list of ids).',
+      description: 'Which reviewers to run: "core" (the configured core gate), "full" (all enabled reviewers), or "only" (list of reviewer ids or names).',
     },
     only: {
       type: "array",
@@ -49,19 +50,30 @@ export default Plugin.define({
     // quick second toggle would overwrite the first one. Only the overlay delta
     // is persisted, so plugin `options` keep applying to keys the UI never touched.
     let configQueue: Promise<void> = Promise.resolve()
-    function updateConfig(rawConfig: string): Promise<{ config: string }> {
-      const apply = async () => ({ config: JSON.stringify(await applyConfigPatch(ctx, rawConfig)) })
-      const task = configQueue.then(apply, apply)
+    function enqueueConfig<T>(work: () => Promise<T>): Promise<T> {
+      const task = configQueue.then(work, work)
       configQueue = task.then(
         () => undefined,
         () => undefined,
       )
       return task
     }
+    function updateConfig(rawConfig: string): Promise<{ config: string }> {
+      return enqueueConfig(async () => ({ config: JSON.stringify(await applyConfigPatch(ctx, rawConfig)) }))
+    }
+    function applyPresetById(id: string): Promise<{ config: string }> {
+      return enqueueConfig(async () => {
+        const overlay = buildPresetOverlay(await loadOverlay(ctx), id)
+        await saveOverlay(ctx, overlay)
+        return { config: JSON.stringify(await loadConfig(ctx)) }
+      })
+    }
 
     rpcRegistration = (await ctx.rpc.register(SwarmiRpc, {
       getState: async () => ({ state: JSON.stringify(engine.getState()) }),
       getConfig: async () => ({ config: JSON.stringify(await loadConfig(ctx)) }),
+      listPresets: async () => ({ presets: JSON.stringify(listPresets()) }),
+      applyPreset: async (input) => applyPresetById(input.id),
       setConfig: async (input) => updateConfig(input.config),
       review: async (input) => {
         const outcome = await engine.review({
@@ -99,7 +111,7 @@ export default Plugin.define({
         editor.add({
           name: "swarmi_review",
           description:
-            'Run the Swarmi reviewer fleet on the current uncommitted changes (staged + unstaged vs HEAD, plus untracked files). mode="core" runs the fast 4-reviewer gate, mode="full" runs all enabled reviewers, mode="only" reruns the reviewer ids from the previous FAILED line. Returns a verdict table and the BLOCK findings.',
+            'Run the Swarmi reviewer fleet on the current uncommitted changes (staged + unstaged vs HEAD, plus untracked files). mode="core" runs the configured core gate, mode="full" runs all enabled reviewers (built-in and custom), mode="only" reruns the reviewer ids or names from the previous FAILED line. Returns a verdict table and the BLOCK findings.',
           input: REVIEW_TOOL_INPUT as any,
           execute: async (input: any, toolContext: any) => {
             const outcome = await engine.review({

@@ -31,3 +31,12 @@ test("orchestrator prompt skips the core gate when no core reviewer is enabled",
 test("orchestrator prompt handles an empty task", () => {
   assert.match(buildOrchestratorPrompt("   ", defaultConfig()), /no task text was given/)
 })
+
+test("orchestrator prompt names custom core reviewers", () => {
+  const cfg = mergeConfig(defaultConfig(), {
+    reviewers: { "rv-docs": { name: "docs", lens: "Check docs." } },
+    core: ["rv-docs", "security"],
+  })
+  const prompt = buildOrchestratorPrompt("Update the docs", cfg)
+  assert.match(prompt, /the fast core reviewers: docs, security/)
+})

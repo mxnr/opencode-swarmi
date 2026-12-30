@@ -1,15 +1,8 @@
 import { realpathSync } from "node:fs"
 import type { Plugin } from "@opencode/plugin"
 import { CREDENTIAL_READ_PATTERNS, collectChangeSet, formatChangeSet } from "./changes.ts"
-import { loadConfig, type ModelRef, type SwarmiConfig } from "./config.ts"
-import {
-  REVIEWERS,
-  REVIEWER_BY_ID,
-  buildReviewerPrompt,
-  normalizeReviewerId,
-  parseVerdict,
-  type ReviewerDef,
-} from "./reviewers.ts"
+import { loadConfig, resolveReviewerKey, type ModelRef, type ReviewerConfig, type SwarmiConfig } from "./config.ts"
+import { buildReviewerPrompt, parseVerdict } from "./reviewers.ts"
 import { STATE_KEY, type AgentState, type RunMode, type RunState } from "./state.ts"
 
 /**
@@ -316,12 +309,12 @@ export class SwarmiEngine {
   private selectReviewers(cfg: SwarmiConfig, mode: RunMode, only?: string[]): string[] {
     const enabled = (id: string) => cfg.reviewers[id]?.enabled !== false
     if (mode === "core") return cfg.core.filter(enabled)
-    if (mode === "full") return REVIEWERS.filter((r) => enabled(r.id)).map((r) => r.id)
+    if (mode === "full") return Object.keys(cfg.reviewers).filter(enabled)
     const selected: string[] = []
     const raw = Array.isArray(only) ? only : []
     if (raw.length === 0) throw new Error('mode "only" needs only: [reviewer ids]')
     for (const name of raw) {
-      const id = normalizeReviewerId(String(name))
+      const id = resolveReviewerKey(cfg, String(name))
       if (!id) throw new Error(`unknown reviewer: ${String(name)}`)
       if (!selected.includes(id)) selected.push(id)
     }
@@ -359,7 +352,7 @@ export class SwarmiEngine {
 
     const agents: AgentState[] = selectedIDs.map((id) => ({
       id,
-      name: REVIEWER_BY_ID[id]?.name ?? id,
+      name: cfg.reviewers[id]?.name ?? id,
       status: "queued",
     }))
     const state: RunState = {
@@ -395,7 +388,7 @@ export class SwarmiEngine {
         const waveResults = await Promise.all(
           wave.map(async (id) => {
             const agent = agentByID.get(id)!
-            const reviewer = REVIEWER_BY_ID[id]!
+            const reviewer = cfg.reviewers[id]!
             const outcome = await this.runReviewer(cfg, reviewer, agent, models.get(id)!, {
               sessionID: request.sessionID,
               runId: state.runId,
@@ -447,13 +440,13 @@ export class SwarmiEngine {
 
     return {
       state: JSON.parse(JSON.stringify(state)) as RunState,
-      summary: this.buildSummary(state, reports),
+      summary: this.buildSummary(state, reports, cfg),
     }
   }
 
   private async runReviewer(
     cfg: SwarmiConfig,
-    reviewer: ReviewerDef,
+    reviewer: ReviewerConfig,
     agent: AgentState,
     model: ModelRef,
     options: {
@@ -488,7 +481,7 @@ export class SwarmiEngine {
           ...(options.directory ? { location: { directory: options.directory } } : {}),
           agent: cfg.agent || "explore",
           model: { id: model.id, providerID: model.providerID, ...(model.variant ? { variant: model.variant } : {}) },
-          metadata: { swarmi: { reviewer: reviewer.id, runId: options.runId } },
+          metadata: { swarmi: { reviewer: agent.id, runId: options.runId } },
           permissions: options.permissions as any,
         }),
       )
@@ -547,6 +540,7 @@ export class SwarmiEngine {
   private buildSummary(
     state: RunState,
     reports: Array<{ id: string; status: string; text: string; ms?: number; error?: string }>,
+    cfg: SwarmiConfig,
   ): string {
     const seconds = ((state.finishedAt ?? Date.now()) - state.startedAt) / 1000
     const lines: string[] = []
@@ -558,7 +552,7 @@ export class SwarmiEngine {
     else lines.push("All reviewers approved.")
     for (const report of reports) {
       lines.push("")
-      const name = REVIEWER_BY_ID[report.id]?.name ?? report.id
+      const name = cfg.reviewers[report.id]?.name ?? report.id
       const took = report.ms !== undefined ? ` (${(report.ms / 1000).toFixed(1)}s)` : ""
       if (report.status === "block" && report.text.trim()) {
         lines.push(`## ${name} — BLOCK${took}`)

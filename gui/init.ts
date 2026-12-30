@@ -31,24 +31,13 @@ interface StateView {
   agents: AgentView[]
 }
 
-interface ReviewerSettings {
+interface PresetView {
   id: string
   name: string
-  title: string
+  description: string
+  reviewers: string[]
+  core: string[]
 }
-
-const REVIEWERS: ReviewerSettings[] = [
-  { id: "rv-correctness", name: "correctness", title: "correctness and regressions" },
-  { id: "rv-security", name: "security", title: "security" },
-  { id: "rv-adversary", name: "adversary", title: "adversarial red team" },
-  { id: "rv-tests", name: "tests", title: "tests and coverage gaps" },
-  { id: "rv-concurrency", name: "concurrency", title: "async, concurrency and lifecycle" },
-  { id: "rv-api-compat", name: "api-compat", title: "contracts and backward compatibility" },
-  { id: "rv-errors", name: "errors", title: "error handling and resource safety" },
-  { id: "rv-perf", name: "perf", title: "performance" },
-  { id: "rv-simplicity", name: "simplicity", title: "simplicity and maintainability" },
-  { id: "rv-integration", name: "integration", title: "cross-cutting integration and drift" },
-]
 
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
@@ -86,6 +75,10 @@ export default plugin.defineWindow((ctx: any) => {
   let config: any = null
   let configRaw = ""
   let configError = ""
+  let presets: PresetView[] = []
+  let presetsError = ""
+  let presetError = ""
+  let activePreset = ""
   let tick = 0
   let lastConfigPoll = 0
 
@@ -189,6 +182,7 @@ export default plugin.defineWindow((ctx: any) => {
           configRaw = out.config
           config = parsed
           configError = ""
+          presetError = ""
         } else {
           configError = res?.error || res?.json?.error?.message || res?.json?.error || `setConfig failed (${res?.status ?? "?"})`
         }
@@ -199,16 +193,71 @@ export default plugin.defineWindow((ctx: any) => {
     })
   }
 
+  async function refreshPresets(): Promise<void> {
+    try {
+      const res = await rpcWithTimeout("listPresets", {})
+      const out = rpcOutput(res)
+      if (out && typeof out.presets === "string") {
+        const parsed = JSON.parse(out.presets)
+        if (Array.isArray(parsed)) {
+          presets = parsed as PresetView[]
+          presetsError = ""
+          configChanged.Fire()
+          return
+        }
+      }
+      const message = res?.error || res?.json?.error?.message || res?.json?.error || `listPresets failed (${res?.status ?? "?"})`
+      if (message !== presetsError) {
+        presetsError = message
+        configChanged.Fire()
+      }
+    } catch (error: any) {
+      const message = error?.message ?? String(error)
+      if (message !== presetsError) {
+        presetsError = message
+        configChanged.Fire()
+      }
+    }
+  }
+
+  function applyPreset(id: string): Promise<void> {
+    return enqueueConfig(async () => {
+      try {
+        const res = await rpcWithTimeout("applyPreset", { id })
+        const out = rpcOutput(res)
+        if (out && typeof out.config === "string") {
+          const parsed = JSON.parse(out.config)
+          configRaw = out.config
+          config = parsed
+          configError = ""
+          presetError = ""
+          activePreset = id
+        } else {
+          presetError = res?.error || res?.json?.error?.message || res?.json?.error || `applyPreset failed (${res?.status ?? "?"})`
+        }
+      } catch (error: any) {
+        presetError = error?.message ?? String(error)
+      }
+      configChanged.Fire()
+    })
+  }
+
   task.spawn(async () => {
     await refreshState()
     await refreshConfig()
     changed.Fire()
+    // Presets load off the critical path so a slow listPresets never delays the panel.
+    void refreshPresets()
     while (!task.signal.aborted) {
       const before = stateRaw
       await refreshState()
       const running = state?.status === "running"
       if (running) tick = (tick + 1) % SPIN.length
-      if (Date.now() - lastConfigPoll > 10_000) await refreshConfig()
+      if (Date.now() - lastConfigPoll > 10_000) {
+        await refreshConfig()
+        // Keep retrying while presets are unavailable so the settings page recovers after a reload.
+        if (presets.length === 0) void refreshPresets()
+      }
       if (running || before !== stateRaw) changed.Fire()
       await task.wait(running ? 0.14 : 0.9)
     }
@@ -325,26 +374,65 @@ export default plugin.defineWindow((ctx: any) => {
       }
       const core: string[] = Array.isArray(config.core) ? config.core : []
       const rows: any[] = []
-      rows.push(
-        ui.text("Reviewer fleet", { weight: "semibold", color: "text-strong" }),
-      )
+      rows.push(ui.text("Presets", { weight: "semibold", color: "text-strong" }))
       rows.push(
         ui.text(
-          "Pick the model each reviewer runs on and switch a reviewer off if you do not want it in the full gate. The core gate is the fast first pass.",
+          "Start from a prebuilt fleet combination. Applying a preset replaces the reviewer mix and the core gate; per-reviewer model choices for built-in reviewers are kept.",
+          { color: "text-weak", size: 12, wrap: true },
+        ),
+      )
+      if (presets.length > 0) {
+        rows.push(
+          ui.select({
+            key: "swarmi.preset",
+            value: activePreset,
+            options: [
+              { value: "", label: "Choose a preset…" },
+              ...presets.map((p) => ({ value: p.id, label: `${p.name} · ${p.reviewers.length} reviewers` })),
+            ],
+            w: 320,
+            onChange: view.Handler(async (event: any) => {
+              const id = String(event?.value ?? "")
+              if (id) await applyPreset(id)
+            }),
+          }),
+        )
+        rows.push(
+          ui.text(
+            presets.map((p) => `${p.name}: ${p.reviewers.length} reviewers, core ${p.core.join(", ")}`).join(" · "),
+            { size: 11, color: "text-faint", wrap: true },
+          ),
+        )
+      } else if (presetsError) {
+        rows.push(ui.text(`Presets unavailable: ${presetsError}`, { color: "status-danger", size: 12, wrap: true }))
+      } else {
+        rows.push(ui.text("Loading presets…", { color: "text-faint", size: 12 }))
+      }
+      if (presetError) rows.push(ui.text(`Preset failed: ${presetError}`, { color: "status-danger", size: 12, wrap: true }))
+      rows.push(ui.text("Reviewer fleet", { weight: "semibold", color: "text-strong" }))
+      rows.push(
+        ui.text(
+          "Pick the model each reviewer runs on, switch a reviewer off if you do not want it in the full gate, and mark which reviewers belong to the core gate. Custom reviewers can be added and their instructions edited through config (see README).",
           { color: "text-weak", size: 12, wrap: true },
         ),
       )
       if (configError) rows.push(ui.text(`Save failed: ${configError}`, { color: "status-danger", size: 12, wrap: true }))
-      for (const reviewer of REVIEWERS) {
-        const rc = config.reviewers?.[reviewer.id] ?? { enabled: true, model: null }
+      for (const [reviewerId, rcRaw] of Object.entries<any>(config.reviewers ?? {})) {
+        const reviewer = {
+          id: reviewerId,
+          name: rcRaw?.name ?? reviewerId,
+          title: rcRaw?.title ?? reviewerId,
+          custom: rcRaw?.custom === true,
+        }
+        const rc = rcRaw ?? { enabled: true, model: null }
         const current = rc.model ? `${rc.model.providerID}/${rc.model.id}${rc.model.variant ? `#${rc.model.variant}` : ""}` : ""
-        const inCore = core.includes(reviewer.id)
+        const inCore = core.includes(reviewerId)
         rows.push(
           ui.settingsRow(
             {
               key: `swarmi.row.${reviewer.id}`,
               title: reviewer.name,
-              description: reviewer.title,
+              description: reviewer.custom ? `${reviewer.title} · custom reviewer` : reviewer.title,
             },
             ui.row({ gap: 10, align: "center" }, [
               ui.select({
@@ -406,7 +494,7 @@ export default plugin.defineWindow((ctx: any) => {
   ctx.AddSettingsPage({
     id: "swarmi",
     title: "Swarmi",
-    description: "Reviewer models, core gate and enabled reviewers",
+    description: "Presets, reviewer models, core gate and enabled reviewers",
     icon: "swarmi:robot",
     render: (view: any) => settings(view),
   })

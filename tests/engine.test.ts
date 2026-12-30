@@ -408,3 +408,49 @@ test("a session created after the timeout is cleaned up as an orphan", async () 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("custom reviewers run with their own instructions and can live in core", async () => {
+  const dir = tempRepo()
+  try {
+    const env = makeEnv(dir)
+    env.ctx.options = { defaultModel: "test/model" }
+    // Custom reviewers and instruction overrides live in the user-level overlay (setConfig).
+    env.store.set("swarmi.config", {
+      reviewers: {
+        "rv-docs": { name: "docs", title: "documentation", lens: "Check that docs match the behavior change." },
+        correctness: { lens: "Custom correctness instructions for this repo." },
+      },
+      core: ["rv-docs", "rv-correctness"],
+    })
+    const engine = new SwarmiEngine(env.ctx)
+    await engine.init()
+
+    // `only` resolves a custom reviewer by name (and FAILED-line token), runs its custom lens and reports its name.
+    env.behavior = { docs: "BLOCK" }
+    const outcome = await engine.review({ mode: "only", only: ["docs(BLOCK)"] })
+    assert.equal(outcome.state.status, "failed")
+    assert.equal(outcome.state.block, 1)
+    assert.deepEqual(outcome.state.failed, ["rv-docs(BLOCK)"])
+    assert.equal(outcome.state.agents[0]!.id, "rv-docs")
+    assert.equal(outcome.state.agents[0]!.name, "docs")
+    assert.match(outcome.summary, /## docs — BLOCK/)
+    const docsPrompt = env.prompts.get(env.created[0]!.id)!
+    assert.match(docsPrompt, /## Your lens: documentation/)
+    assert.match(docsPrompt, /Check that docs match the behavior change\./)
+
+    // A built-in reviewer's overridden instructions reach its prompt too, and core uses the custom reviewer.
+    env.behavior = {}
+    const core = await engine.review({ mode: "core" })
+    assert.equal(core.state.status, "passed")
+    assert.equal(core.state.total, 2)
+    assert.deepEqual(core.state.agents.map((a) => a.id), ["rv-docs", "rv-correctness"])
+    const correctnessSession = env.created.find((c) => c.args.title === "swarmi · correctness")!
+    assert.match(env.prompts.get(correctnessSession.id)!, /Custom correctness instructions for this repo\./)
+
+    // The custom reviewer also runs in the full gate.
+    const full = await engine.review({ mode: "full" })
+    assert.ok(full.state.agents.some((a) => a.id === "rv-docs"))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

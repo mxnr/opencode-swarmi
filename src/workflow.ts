@@ -1,10 +1,9 @@
 import type { SwarmiConfig } from "./config.ts"
-import { REVIEWER_BY_ID } from "./reviewers.ts"
 
 export function buildOrchestratorPrompt(userPrompt: string, cfg: SwarmiConfig): string {
   const core = cfg.core
     .filter((id) => cfg.reviewers[id]?.enabled !== false)
-    .map((id) => REVIEWER_BY_ID[id]?.name ?? id)
+    .map((id) => cfg.reviewers[id]?.name ?? id)
     .join(", ")
   const coreStep = core
     ? `2. Quick gate: call the \`swarmi_review\` tool with {"mode":"core"} (the fast core reviewers: ${core}). Fix every BLOCKER/MAJOR finding it reports, then call core again. Repeat until core reports PASS, for at most 3 core rounds.`

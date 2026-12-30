@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
-import { REVIEWERS, normalizeReviewerId } from "./reviewers.ts"
+import { resolveReviewerKey } from "./config.ts"
 import { SwarmiRpc } from "./rpc.ts"
 
 type FleetStatus = "queued" | "working" | "approve" | "block" | "error"
@@ -33,19 +33,6 @@ const POLL_MS = 900
 /** Slow fallback poll when nothing is running (or the strip is hidden). */
 const POLL_IDLE_MS = 5000
 const POLL_HIDDEN_MS = 10_000
-
-const SHORT: Record<string, string> = {
-  "rv-correctness": "correct",
-  "rv-security": "security",
-  "rv-adversary": "adversary",
-  "rv-tests": "tests",
-  "rv-concurrency": "async",
-  "rv-api-compat": "api",
-  "rv-errors": "errors",
-  "rv-perf": "perf",
-  "rv-simplicity": "simple",
-  "rv-integration": "integr",
-}
 
 function useSpinner(working: () => boolean) {
   const [frame, setFrame] = createSignal(0)
@@ -169,7 +156,7 @@ function FleetSidebar(props: { state: FleetState | null }) {
               >
                 {glyphOf(agent.status, frame())}
               </span>
-              <span style={{ fg: ctx.theme.text.base }}> {SHORT[agent.id] ?? agent.name ?? agent.id}</span>
+              <span style={{ fg: ctx.theme.text.base }}> {agent.name ?? agent.id}</span>
               <Show when={agent.ms !== undefined}>
                 <span style={{ fg: ctx.theme.text.faint }}> {(agent.ms! / 1000).toFixed(0)}s</span>
               </Show>
@@ -273,8 +260,25 @@ export default Plugin.define({
       }
     }
 
+    async function loadConfigForCommand(): Promise<any | null> {
+      try {
+        const res: any = await callWithTimeout(() => rpc.getConfig({}))
+        if (!res) throw new Error("request timed out")
+        return JSON.parse(res.config)
+      } catch (error) {
+        context.ui.toast.show({
+          message: `Swarmi: config unavailable — ${error instanceof Error ? error.message : String(error)}`,
+          variant: "error",
+        })
+        return null
+      }
+    }
+
     async function configureFromArgs(args: string) {
-      const [rawName, rawValue] = args.trim().split(/\s+/)
+      // `<reviewer> <value>`: the value is the last token, the reviewer name may contain spaces.
+      const tokens = args.trim().split(/\s+/).filter(Boolean)
+      const rawValue = tokens.length > 1 ? tokens[tokens.length - 1] : undefined
+      const rawName = (rawValue ? tokens.slice(0, -1) : tokens).join(" ")
       if (!rawName) {
         context.ui.toast.show({
           message: "Swarmi: /swarmi-config <reviewer> <provider/model | on | off | inherit>",
@@ -282,7 +286,9 @@ export default Plugin.define({
         })
         return
       }
-      const id = normalizeReviewerId(rawName)
+      const cfg = await loadConfigForCommand()
+      if (!cfg) return
+      const id = resolveReviewerKey(cfg, rawName)
       if (!id) {
         context.ui.toast.show({ message: `Swarmi: unknown reviewer "${rawName}"`, variant: "error" })
         return
@@ -303,27 +309,17 @@ export default Plugin.define({
     }
 
     async function configureWithDialog() {
-      let cfg: any
-      try {
-        const res: any = await callWithTimeout(() => rpc.getConfig({}))
-        if (!res) throw new Error("request timed out")
-        cfg = JSON.parse(res.config)
-      } catch (error) {
-        context.ui.toast.show({
-          message: `Swarmi: config unavailable — ${error instanceof Error ? error.message : String(error)}`,
-          variant: "error",
-        })
-        return
-      }
+      const cfg = await loadConfigForCommand()
+      if (!cfg) return
       const pick = await context.ui.dialog.select<string>({
         title: "Swarmi · reviewer",
-        options: REVIEWERS.map((r) => {
-          const rc = cfg?.reviewers?.[r.id]
+        options: Object.entries<any>(cfg?.reviewers ?? {}).map(([id, rc]) => {
           const model = rc?.model
             ? `${rc.model.providerID}/${rc.model.id}${rc.model.variant ? `#${rc.model.variant}` : ""}`
             : "—"
           const flag = rc?.enabled === false ? "disabled" : "enabled"
-          return { title: r.id.replace(/^rv-/, ""), value: r.id, description: `${r.title} · ${flag} · ${model}` }
+          const title = `${rc?.name ?? id.replace(/^rv-/, "")}${rc?.custom ? " (custom)" : ""}`
+          return { title, value: id, description: `${rc?.title ?? id} · ${flag} · ${model}` }
         }),
       })
       if (!pick) return
@@ -400,6 +396,52 @@ export default Plugin.define({
             const args = (input ?? "").trim()
             if (args) await configureFromArgs(args)
             else await configureWithDialog()
+          },
+        },
+        {
+          id: "swarmi.preset",
+          title: "Swarmi: apply a reviewer preset",
+          group: "Swarmi",
+          palette: true,
+          slash: { name: "swarmi-preset", arguments: true },
+          run: async (input) => {
+            const arg = (input ?? "").trim().toLowerCase()
+            let id = arg
+            if (!id) {
+              // Only the picker needs the preset list; an explicit id goes straight to applyPreset.
+              let presets: any[] = []
+              try {
+                const res: any = await callWithTimeout(() => rpc.listPresets({}))
+                if (!res) throw new Error("request timed out")
+                presets = JSON.parse(res.presets)
+              } catch (error) {
+                context.ui.toast.show({
+                  message: `Swarmi: presets unavailable — ${error instanceof Error ? error.message : String(error)}`,
+                  variant: "error",
+                })
+                return
+              }
+              const pick = await context.ui.dialog.select<string>({
+                title: "Swarmi · preset",
+                options: presets.map((p) => ({
+                  title: p.name,
+                  value: p.id,
+                  description: `${p.description} · ${p.reviewers.length} reviewers · core: ${(p.core ?? []).join(", ")}`,
+                })),
+              })
+              if (!pick) return
+              id = pick
+            }
+            try {
+              const res: any = await callWithTimeout(() => rpc.applyPreset({ id }))
+              if (!res) throw new Error("request timed out")
+              context.ui.toast.show({ message: `Swarmi: preset "${id}" applied`, variant: "success" })
+            } catch (error) {
+              context.ui.toast.show({
+                message: `Swarmi: preset "${id}" failed — ${error instanceof Error ? error.message : String(error)}`,
+                variant: "error",
+              })
+            }
           },
         },
       ],

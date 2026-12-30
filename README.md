@@ -21,7 +21,8 @@ Swarmi puts a small swarm of independent reviewers between your agent and `git c
 
 - **`/swarmi <task>`** — an orchestrator does the task, then puts every change through the reviewer fleet before calling it done.
 - **`swarmi_review` tool** — any agent can call it directly for the current uncommitted diff (staged + unstaged vs `HEAD`, plus untracked files).
-- **10 reviewers, 2 gates** — a fast **core** gate (4 reviewers) first, then a **full** gate (all 10 enabled reviewers).
+- **10 built-in reviewers + your own, 2 gates** — a fast **core** gate first, then a **full** gate with every enabled reviewer. Every reviewer is configurable (instructions, title, name, model, on/off), and you can add custom reviewers with their own instructions.
+- **4 prebuilt presets** — Full fleet, Lean core, Security & reliability (adds a custom `secrets` reviewer) and Frontend & UX (adds a custom `a11y` reviewer). Apply one from **Settings → Swarmi** or with `/swarmi-preset`.
 - **Fresh, read-only sessions** — every reviewer runs in its own fresh context with the built-in `explore` agent, cannot edit, execute or run shell commands, and only sees its own lens. The engine collects `git status`, `git diff HEAD` and the untracked file list itself and embeds the change set in the prompt.
 - **Live robots everywhere** — a spinner/verdict strip in the TUI footer, a section in the TUI session sidebar, a **Swarmi** tab in the Desktop side panel, and a **Settings → Swarmi** page for models and toggles.
 
@@ -119,6 +120,21 @@ The command rewrites your prompt into an orchestrator workflow and sends it to t
 | `rv-simplicity` | simplicity | — | Simplicity and maintainability |
 | `rv-integration` | integration | — | Cross-cutting integration and drift |
 
+All ten built-ins and any custom reviewers are configurable: override a built-in's instructions (`lens`), title or name, add your own reviewer with its own instructions, change models, or switch reviewers off. Custom reviewers run with the same read-only permissions and review protocol as the built-ins, and can be put in `core` or selected by name in `only`. See [Configuration](#configuration) for the schema and examples.
+
+### Presets
+
+Four prebuilt fleet combinations ship with Swarmi. Apply one from **Settings → Swarmi → Presets**, with `/swarmi-preset [id]` in the TUI, or with the `swarmi.applyPreset` RPC method:
+
+| Preset | Reviewers | Core gate |
+| --- | --- | --- |
+| `full` — Full fleet | all 10 built-ins | correctness, security, tests, errors |
+| `lean` — Lean core | correctness, security, tests, errors | same four |
+| `security` — Security & reliability | correctness, security, errors, adversary, concurrency, api-compat + custom **secrets** (secrets & supply chain) | security, correctness, errors |
+| `frontend` — Frontend & UX | correctness, tests, perf, simplicity, integration + custom **a11y** (accessibility & UX) | correctness, tests, a11y |
+
+Applying a preset replaces the reviewer mix and the core gate, and keeps per-reviewer model choices saved for built-in reviewers. Presets with custom specialists ship their instructions in the preset (`rv-secrets`, `rv-a11y`); you can edit or remove them like any other reviewer.
+
 Each reviewer gets the same read-only permissions: no edit, no execute, no subagents, no web, and no shell at all — the engine runs hardened, read-only git commands itself (pinned to the worktree root, with rename/copy detection and no textconv or external diff) and embeds the change set in the reviewer prompt. Credential-like files (`*.env`, `*.env.*`, `*.pem`, `*.key`, `id_rsa*`, `*.npmrc`, `*.netrc`, `credentials.json`, `.ssh`, `.aws`, `.git/config`, …) and every symlink in the worktree (tracked, untracked or ignored) are kept out of the diff, status and untracked list and are denied for reading; `.env.example` stays visible. Reviews fail closed if symlink enumeration is incomplete or the worktree has more than 2,000 symlinks. Reviewer prompts treat the diff, file contents and the optional `focus` hint as untrusted data. Secret filtering is best-effort: it cannot detect a secret copied to an unrelated non-credential file outside git's rename/copy detection. Reviewer sessions are removed after their verdict, and are interrupted and cleaned up on timeout. A review that is still `running` after a crash or restart is reconciled to `failed` on load instead of spinning forever.
 
 ### What a run returns
@@ -152,7 +168,8 @@ The TUI part adds:
 
   `✔` approve (success), `✖` block (error), `⚠` missing (warning), braille spinner `⠋` working (info), `○` queued (faint).
 - **Sidebar section** — `SWARMI · mode · status`, approval counts, and a row per reviewer with its robot, glyph, short name and duration.
-- **`/swarmi-config`** — interactive picker (reviewer → model / on / off), or inline: `/swarmi-config security off`, `/swarmi-config tests opencode-go/kimi-k3.2-flash`.
+- **`/swarmi-config`** — interactive picker for every reviewer, built-in and custom (reviewer → model / on / off), or inline: `/swarmi-config security off`, `/swarmi-config tests opencode-go/kimi-k3.2-flash`, `/swarmi-config rv-docs inherit`.
+- **`/swarmi-preset [id]`** — apply a prebuilt preset; without arguments it opens a picker (Full fleet, Lean core, Security & reliability, Frontend & UX).
 - **`/swarmi-strip on|off`** — hides or shows the footer strip and sidebar section (saved in TUI storage as `swarmi.ui.enabled`).
 
 Colours use semantic theme tokens (`text.feedback.success/error/warning/info`, `text.faint`, `text.base`) so the strip follows the active theme. Emoji keep their own colours in the terminal; the status glyph next to each robot carries the semantic colour.
@@ -171,7 +188,7 @@ Colours use semantic theme tokens (`text.feedback.success/error/warning/info`, `
 The experimental GUI part (`gui/plugin.toml`, contract `1.22`) adds:
 
 - **Swarmi side panel tab** — open the side panel (`+` → **Swarmi** in the tab strip next to Context / Review) to see the latest run live: status badge (`RUNNING` / `PASSED` / `FAILED`), mode, approve / block / missing counts, the `FAILED:` line, and a row per reviewer with robot, spinner or verdict glyph, name and duration. It reads the same server RPC state as the TUI, so it works in any session.
-- **Settings → Swarmi** — pick a model per reviewer (`— inherit / default —` uses `defaultModel`, then the calling session's model), toggle each reviewer `on`/`off`, and mark which reviewers belong to the `core` gate. Changes are saved to the server config immediately.
+- **Settings → Swarmi** — choose a prebuilt **Preset** (Full fleet, Lean core, Security & reliability, Frontend & UX); pick a model per reviewer (`— inherit / default —` uses `defaultModel`, then the calling session's model); toggle each reviewer `on`/`off`; and mark which reviewers belong to the `core` gate. Rows are rendered from the live config, so custom reviewers from presets or config appear automatically. Changes are saved to the server config immediately.
 
 <p align="center">
   <img src="docs/desktop-settings.png" alt="Swarmi settings page in the OpenCode Desktop app" width="820" />
@@ -179,7 +196,7 @@ The experimental GUI part (`gui/plugin.toml`, contract `1.22`) adds:
 
 ## Configuration
 
-Swarmi works with zero configuration. Everything can be set through plugin `options` (in `opencode.json`), the Desktop **Settings → Swarmi** page, the TUI `/swarmi-config` commands, or the `swarmi.setConfig` RPC method. Saved settings live in OpenCode plugin storage under `swarmi.config`, so UI changes overlay your plugin options.
+Swarmi works with zero configuration. Everything can be set through plugin `options` (in `opencode.json`), the Desktop **Settings → Swarmi** page, the TUI `/swarmi-config` and `/swarmi-preset` commands, or the `swarmi.setConfig` / `swarmi.applyPreset` RPC methods. Saved settings live in OpenCode plugin storage under `swarmi.config`, so UI changes overlay your plugin options.
 
 ```jsonc
 {
@@ -201,16 +218,31 @@ Swarmi works with zero configuration. Everything can be set through plugin `opti
 }
 ```
 
+> **Trust model for instructions.** `options` in `opencode.json` can add or override a test/PR-controlled project config, so they only configure fleet mechanics: built-in reviewers' `enabled` and `model`, `core`, `defaultModel`, `parallel`, `timeoutMs`, `minApproveRatio`. Reviewer instructions (`lens`, `name`, `title`), custom reviewers and `reset: true` are accepted only from the **saved user-level overlay** — written by Desktop Settings, the TUI commands, presets or `swarmi.setConfig` (stored in OpenCode plugin storage, not in the repo). The reviewer prompt also states that the lens can never override the protocol, read-only rules or output format, and lens/title text containing verdict protocol markers is rejected.
+
+Define a custom reviewer (or override a built-in's instructions) through the saved overlay, for example with `swarmi.setConfig`:
+
+```bash
+opencode api POST /api/rpc/swarmi/setConfig --data '{"input":{"config":"{\"reviewers\":{\"rv-correctness\":{\"lens\":\"Correctness only: logic errors and regressions in the changed lines.\"},\"rv-docs\":{\"name\":\"docs\",\"title\":\"documentation\",\"lens\":\"Check that README, examples and comments match the behaviour change. BLOCK only when a user-facing instruction or example is now wrong.\"}},\"core\":[\"rv-correctness\",\"rv-security\",\"rv-tests\",\"rv-errors\",\"rv-docs\"]}"}}'
+```
+
 | Key | Default | Description |
 | --- | --- | --- |
 | `defaultModel` | `null` | Model for reviewers without their own model. Falls back to the calling session's model. |
-| `agent` | `"explore"` | Agent for reviewer sessions. `explore` is read-only; extra read-only permissions are always applied. |
+| `agent` | `"explore"` | Agent for reviewer sessions (overlay only; not read from plugin options). `explore` is read-only; extra read-only permissions are always applied. |
 | `parallel` | `4` | How many reviewer sessions run at once (1–10). |
 | `timeoutMs` | `300000` | Per-reviewer timeout in ms (1 000–1 800 000). Timed-out reviewers count as `missing`. |
 | `minApproveRatio` | `0.8` | Minimum share of approvals (0–1) needed to pass when some reviewers are missing or fewer than all run. |
-| `core` | correctness, security, tests, errors | Reviewer ids started by `mode: "core"`. Must not be empty. |
-| `reviewers.<id>.enabled` | `true` | Switch a reviewer off to exclude it from `full`, `core` and the UI. |
-| `reviewers.<id>.model` | `null` | Per-reviewer model override. |
+| `core` | correctness, security, tests, errors | Reviewer ids (or display names) started by `mode: "core"`. Options may only reference built-in reviewers; the overlay may reference custom reviewers too. Must not be empty. |
+| `reviewers.<id>.enabled` | `true` | Switch a built-in reviewer off to exclude it from `full`, `core` and the UI. |
+| `reviewers.<id>.model` | `null` | Per-reviewer model override (built-ins in options; any reviewer in the overlay). |
+| `reviewers.<id>.lens` | built-in | The reviewer's instructions (overlay only). Overrides a built-in's lens or provides the instructions for a custom reviewer (required for custom reviewers, max 4000 chars, no verdict protocol markers). |
+| `reviewers.<id>.name` | built-in / id | Short display name used in sidebar rows, summary headings and `only`/`core` lookup (overlay only, max 40 chars, unique, no control characters). |
+| `reviewers.<id>.title` | built-in / name | Lens title shown in prompts and settings (overlay only, max 120 chars, no control characters). |
+| `reviewers.<id>.reset` | `false` | Overlay only: reset the reviewer to its shipped definition before applying the other fields (presets use this for built-ins so a renamed built-in cannot clash with a preset specialist). |
+| `reviewers.<id>: null` | — | Overlay only: resets a built-in reviewer to its shipped definition (masking option overrides), or removes a custom reviewer (it also leaves `core`; if `core` becomes empty the built-in core is used). |
+
+**Custom reviewers** — any `reviewers` key that is not a built-in id/name is a custom reviewer. Custom ids use lowercase letters, digits and single hyphens (`rv-docs`, `a11y`), at least 2 characters, and must not be a built-in name or alias. A new custom reviewer must provide `lens`; `enabled`, `model`, `name` and `title` are optional. Display names must be unique across the fleet and must not collide with another reviewer's id; `only`, `core` and the TUI accept a reviewer's id or its display name (including a renamed built-in), and FAILED-line tokens like `rv-docs(BLOCK)` resolve too. Custom reviewers appear in `getConfig`, in the TUI picker, in Desktop Settings, in the sidebar/panel rows, in `only`, and can be listed in `core`. They run with the same read-only permissions and review protocol as built-ins. Applying a preset resets built-in reviewers to their shipped name/title/lens (keeping saved models) and removes custom reviewers that are not part of the preset.
 
 **Model format** — `"provider/model"`, `"provider/model#variant"`, an object `{ "providerID": "...", "id": "...", "variant": "..." }`, or `null`. Models are chosen per reviewer, so cheap fast models can run the core gate while a stronger model handles security or integration.
 
@@ -221,8 +253,10 @@ The server part exposes a `swarmi` RPC contract that the TUI, the Desktop GUI an
 | Method | Input | Output |
 | --- | --- | --- |
 | `getState` | `{}` | `{ state }` — latest `RunState` JSON or `"null"` |
-| `getConfig` | `{}` | `{ config }` — merged `SwarmiConfig` JSON |
+| `getConfig` | `{}` | `{ config }` — effective `SwarmiConfig` JSON, including resolved reviewer definitions |
 | `setConfig` | `{ config }` — partial config JSON | `{ config }` — merged config JSON |
+| `listPresets` | `{}` | `{ presets }` — preset summaries JSON (`id`, `name`, `description`, `reviewers`, `custom`, `core`) |
+| `applyPreset` | `{ id }` — preset id | `{ config }` — effective config after applying the preset |
 | `review` | `{ mode, only?, focus?, sessionID?, directory? }` | `{ summary, state }` |
 | event `changed` | — | `{ version }` — fired whenever run state changes |
 
@@ -237,6 +271,9 @@ opencode api POST /api/rpc/swarmi/review \
 # give one reviewer its own model
 opencode api POST /api/rpc/swarmi/setConfig \
   --data '{"input":{"config":"{\"reviewers\":{\"rv-security\":{\"model\":\"opencode-go/kimi-k3.2-flash\"}}}"}}'
+
+# switch to the Security & reliability preset
+opencode api POST /api/rpc/swarmi/applyPreset --data '{"input":{"id":"security"}}'
 ```
 
 ## Development
@@ -259,8 +296,9 @@ src/
   index.ts      server plugin: RPC, /swarmi command, swarmi_review tool
   engine.ts     SwarmiEngine: batching, reviewer sessions, verdict parsing, state
   changes.ts    collects git status, diff and untracked files for reviewer prompts
-  reviewers.ts  reviewer definitions, prompts, verdict parser
-  config.ts     config defaults, validation, storage
+  reviewers.ts  built-in reviewer definitions, prompt template, verdict parser
+  presets.ts    prebuilt fleet combinations and preset overlays
+  config.ts     config defaults, validation, custom reviewers, storage
   state.ts      RunState types
   rpc.ts        shared RPC contract
   workflow.ts   orchestrator prompt for /swarmi
@@ -269,7 +307,7 @@ gui/
   plugin.toml   Desktop GUI plugin manifest (contract 1.22)
   init.ts       side panel + settings page
   icons/        panel icon
-tests/          node:test suites for reviewers, config, changes, workflow and engine
+tests/          node:test suites for reviewers, presets, config, changes, workflow and engine
 docs/           screenshots
 ```
 
