@@ -1,0 +1,58 @@
+{
+  "name": "opencode-swarmi",
+  "version": "0.1.0",
+  "description": "Mini reviewer swarm for OpenCode — ten reviewer robots, core/full gates, live TUI and Desktop status",
+  "type": "module",
+  "license": "MIT",
+  "author": "mxnr",
+  "homepage": "https://github.com/mxnr/opencode-swarmi#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mxnr/opencode-swarmi.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mxnr/opencode-swarmi/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "ai-agents",
+    "code-review",
+    "multi-agent",
+    "reviewers",
+    "swarm"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./tui": {
+      "types": "./src/tui.tsx",
+      "default": "./src/tui.tsx"
+    },
+    "./rpc": {
+      "types": "./src/rpc.ts",
+      "default": "./src/rpc.ts"
+    },
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "src",
+    "gui",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "^2.7.0"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

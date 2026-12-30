@@ -1,0 +1,132 @@
+import { Plugin } from "@opencode/plugin"
+import { loadConfig, mergeConfig, saveConfig } from "./config.ts"
+import { SwarmiEngine } from "./engine.ts"
+import { SwarmiRpc } from "./rpc.ts"
+import { buildOrchestratorPrompt } from "./workflow.ts"
+
+const REVIEW_TOOL_INPUT = {
+  type: "object",
+  properties: {
+    mode: {
+      type: "string",
+      enum: ["core", "full", "only"],
+      description: 'Which reviewers to run: "core" (fast 4), "full" (all enabled), or "only" (list of ids).',
+    },
+    only: {
+      type: "array",
+      items: { type: "string" },
+      description: 'Reviewer ids for mode "only" (rv-correctness, rv-tests, …; short names like "tests" work too).',
+    },
+    focus: {
+      type: "string",
+      description: "Optional extra focus hint appended to every reviewer prompt.",
+    },
+  },
+  required: ["mode"],
+  additionalProperties: false,
+} as const
+
+export default Plugin.define({
+  id: "swarmi",
+  async setup(ctx) {
+    const engine = new SwarmiEngine(ctx)
+    await engine.init()
+
+    let version = 0
+    let emitChanged: (() => Promise<void>) | undefined
+    engine.onChange(() => {
+      version += 1
+      const emit = emitChanged
+      if (emit) void emit().catch(() => {})
+    })
+
+    let rpcRegistration: { events: { emit: (name: "changed", data: { version: number }) => Promise<void> }; dispose: () => Promise<void> } | undefined
+    emitChanged = async () => {
+      await rpcRegistration?.events.emit("changed", { version })
+    }
+
+    rpcRegistration = (await ctx.rpc.register(SwarmiRpc, {
+      getState: async () => ({ state: JSON.stringify(engine.getState()) }),
+      getConfig: async () => ({ config: JSON.stringify(await loadConfig(ctx)) }),
+      setConfig: async (input) => {
+        const current = await loadConfig(ctx)
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(input.config)
+        } catch {
+          throw new Error("config is not valid JSON")
+        }
+        const next = mergeConfig(current, parsed)
+        await saveConfig(ctx, next)
+        return { config: JSON.stringify(next) }
+      },
+      review: async (input) => {
+        const outcome = await engine.review({
+          mode: input.mode as any,
+          only: input.only,
+          sessionID: input.sessionID,
+          focus: input.focus,
+          directory: input.directory,
+        })
+        return { summary: outcome.summary, state: JSON.stringify(outcome.state) }
+      },
+    })) as any
+
+    const commandRegistration = await ctx.command.transform((editor) => {
+      editor.add({
+        name: "swarmi",
+        description: "Run a task through the Swarmi reviewer fleet loop",
+        execute: async ({ sessionID, prompt, delivery }) => {
+          const config = await loadConfig(ctx)
+          const text = buildOrchestratorPrompt(prompt.text ?? "", config)
+          await ctx.session.prompt({
+            ...prompt,
+            sessionID,
+            text,
+            delivery,
+          })
+        },
+      })
+    })
+
+    const toolRegistration = await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "swarmi_review",
+        description:
+          'Run the Swarmi reviewer fleet on the current uncommitted changes (staged + unstaged vs HEAD, plus untracked files). mode="core" runs the fast 4-reviewer gate, mode="full" runs all enabled reviewers, mode="only" reruns the reviewer ids from the previous FAILED line. Returns a verdict table and the BLOCK findings.',
+        input: REVIEW_TOOL_INPUT as any,
+        execute: async (input: any, toolContext: any) => {
+          const outcome = await engine.review({
+            mode: input?.mode,
+            only: Array.isArray(input?.only) ? input.only : undefined,
+            focus: typeof input?.focus === "string" ? input.focus : undefined,
+            sessionID: toolContext?.sessionID,
+          })
+          return {
+            content: outcome.summary,
+            metadata: {
+              runId: outcome.state.runId,
+              passed: outcome.state.passed === true,
+              approve: outcome.state.approve,
+              block: outcome.state.block,
+              missing: outcome.state.missing,
+              failed: outcome.state.failed,
+            },
+          }
+        },
+      })
+    })
+
+    return async () => {
+      try {
+        await commandRegistration.dispose()
+      } catch {}
+      try {
+        await toolRegistration.dispose()
+      } catch {}
+      try {
+        await rpcRegistration?.dispose()
+      } catch {}
+    }
+  },
+})
