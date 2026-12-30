@@ -22,7 +22,7 @@ Swarmi puts a small swarm of independent reviewers between your agent and `git c
 - **`/swarmi <task>`** — an orchestrator does the task, then puts every change through the reviewer fleet before calling it done.
 - **`swarmi_review` tool** — any agent can call it directly for the current uncommitted diff (staged + unstaged vs `HEAD`, plus untracked files).
 - **10 reviewers, 2 gates** — a fast **core** gate (4 reviewers) first, then a **full** gate (all 10 enabled reviewers).
-- **Fresh, read-only sessions** — every reviewer runs in its own fresh context with the built-in `explore` agent, cannot edit or execute anything, and only sees its own lens.
+- **Fresh, read-only sessions** — every reviewer runs in its own fresh context with the built-in `explore` agent, cannot edit, execute or run shell commands, and only sees its own lens. The engine collects `git status`, `git diff HEAD` and the untracked file list itself and embeds the change set in the prompt.
 - **Live robots everywhere** — a spinner/verdict strip in the TUI footer, a section in the TUI session sidebar, a **Swarmi** tab in the Desktop side panel, and a **Settings → Swarmi** page for models and toggles.
 
 <p align="center">
@@ -86,7 +86,7 @@ The command rewrites your prompt into an orchestrator workflow and sends it to t
 2. **Core gate** — calls `swarmi_review` with `{"mode":"core"}` (correctness, security, tests, errors). Fixes every BLOCKER/MAJOR finding and re-runs core until it passes.
 3. **Full gate** — calls `swarmi_review` with `{"mode":"full"}` once (all enabled reviewers) and fixes BLOCKER/MAJOR findings.
 4. **Retries** — re-runs only failed reviewers with `{"mode":"only","only":["rv-correctness", …]}`, never reviewers that already approved.
-5. When the gates pass, the agent commits the change and replies with the verdicts and commit hash. The orchestrator stops after at most 3 full/only rounds and reports the open findings instead of looping.
+5. When the gates pass, the agent commits the change and replies with the verdicts and commit hash. The orchestrator stops after at most 3 core rounds and at most 3 full/only rounds, and reports the open findings instead of looping.
 
 ### The `swarmi_review` tool
 
@@ -119,7 +119,7 @@ The command rewrites your prompt into an orchestrator workflow and sends it to t
 | `rv-simplicity` | simplicity | — | Simplicity and maintainability |
 | `rv-integration` | integration | — | Cross-cutting integration and drift |
 
-Each reviewer gets the same read-only permissions: no edit, no execute, no subagents, no web, no shell except read-only `git` inspection commands, and no reading `*.env` / `*.env.*` (`.env.example` is allowed). Reviewer sessions are removed after their verdict, and never linger after a timeout.
+Each reviewer gets the same read-only permissions: no edit, no execute, no subagents, no web, and no shell at all — the engine runs hardened, read-only git commands itself (pinned to the worktree root, with rename/copy detection and no textconv or external diff) and embeds the change set in the reviewer prompt. Credential-like files (`*.env`, `*.env.*`, `*.pem`, `*.key`, `id_rsa*`, `*.npmrc`, `*.netrc`, `credentials.json`, `.ssh`, `.aws`, `.git/config`, …) and every symlink in the worktree (tracked, untracked or ignored) are kept out of the diff, status and untracked list and are denied for reading; `.env.example` stays visible. Reviews fail closed if symlink enumeration is incomplete or the worktree has more than 2,000 symlinks. Reviewer prompts treat the diff, file contents and the optional `focus` hint as untrusted data. Secret filtering is best-effort: it cannot detect a secret copied to an unrelated non-credential file outside git's rename/copy detection. Reviewer sessions are removed after their verdict, and are interrupted and cleaned up on timeout. A review that is still `running` after a crash or restart is reconciled to `failed` on load instead of spinning forever.
 
 ### What a run returns
 
@@ -197,7 +197,7 @@ Swarmi works with zero configuration. Everything can be set through plugin `opti
 | `defaultModel` | `null` | Model for reviewers without their own model. Falls back to the calling session's model. |
 | `agent` | `"explore"` | Agent for reviewer sessions. `explore` is read-only; extra read-only permissions are always applied. |
 | `parallel` | `4` | How many reviewer sessions run at once (1–10). |
-| `timeoutMs` | `300000` | Per-reviewer timeout in ms (10 000–1 800 000). Timed-out reviewers count as `missing`. |
+| `timeoutMs` | `300000` | Per-reviewer timeout in ms (1 000–1 800 000). Timed-out reviewers count as `missing`. |
 | `minApproveRatio` | `0.8` | Minimum share of approvals (0–1) needed to pass when some reviewers are missing or fewer than all run. |
 | `core` | correctness, security, tests, errors | Reviewer ids started by `mode: "core"`. Must not be empty. |
 | `reviewers.<id>.enabled` | `true` | Switch a reviewer off to exclude it from `full`, `core` and the UI. |
@@ -239,10 +239,17 @@ ln -s "$PWD/opencode-swarmi" ~/.config/opencode/plugins/swarmi
 
 OpenCode watches `~/.config/opencode/plugins/` and reloads the plugin on change. Nothing needs to be built; edit files in `src/` or `gui/` and check the log (`~/.local/share/opencode/log/opencode.log`) if a part does not load.
 
+Run the test suite (Node 22.7+, no dependencies to install):
+
+```bash
+npm test
+```
+
 ```
 src/
   index.ts      server plugin: RPC, /swarmi command, swarmi_review tool
   engine.ts     SwarmiEngine: batching, reviewer sessions, verdict parsing, state
+  changes.ts    collects git status, diff and untracked files for reviewer prompts
   reviewers.ts  reviewer definitions, prompts, verdict parser
   config.ts     config defaults, validation, storage
   state.ts      RunState types
@@ -253,6 +260,7 @@ gui/
   plugin.toml   Desktop GUI plugin manifest (contract 1.22)
   init.ts       side panel + settings page
   icons/        panel icon
+tests/          node:test suites for reviewers, config, changes, workflow and engine
 docs/           screenshots
 ```
 

@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import { loadConfig, mergeConfig, saveConfig } from "./config.ts"
+import { applyConfigPatch, loadConfig } from "./config.ts"
 import { SwarmiEngine } from "./engine.ts"
 import { SwarmiRpc } from "./rpc.ts"
 import { buildOrchestratorPrompt } from "./workflow.ts"
@@ -45,21 +45,24 @@ export default Plugin.define({
       await rpcRegistration?.events.emit("changed", { version })
     }
 
+    // Config updates are serialized: read-modify-write must not interleave or a
+    // quick second toggle would overwrite the first one. Only the overlay delta
+    // is persisted, so plugin `options` keep applying to keys the UI never touched.
+    let configQueue: Promise<void> = Promise.resolve()
+    function updateConfig(rawConfig: string): Promise<{ config: string }> {
+      const apply = async () => ({ config: JSON.stringify(await applyConfigPatch(ctx, rawConfig)) })
+      const task = configQueue.then(apply, apply)
+      configQueue = task.then(
+        () => undefined,
+        () => undefined,
+      )
+      return task
+    }
+
     rpcRegistration = (await ctx.rpc.register(SwarmiRpc, {
       getState: async () => ({ state: JSON.stringify(engine.getState()) }),
       getConfig: async () => ({ config: JSON.stringify(await loadConfig(ctx)) }),
-      setConfig: async (input) => {
-        const current = await loadConfig(ctx)
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(input.config)
-        } catch {
-          throw new Error("config is not valid JSON")
-        }
-        const next = mergeConfig(current, parsed)
-        await saveConfig(ctx, next)
-        return { config: JSON.stringify(next) }
-      },
+      setConfig: async (input) => updateConfig(input.config),
       review: async (input) => {
         const outcome = await engine.review({
           mode: input.mode as any,
@@ -72,57 +75,81 @@ export default Plugin.define({
       },
     })) as any
 
-    const commandRegistration = await ctx.command.transform((editor) => {
-      editor.add({
-        name: "swarmi",
-        description: "Run a task through the Swarmi reviewer fleet loop",
-        execute: async ({ sessionID, prompt, delivery }) => {
-          const config = await loadConfig(ctx)
-          const text = buildOrchestratorPrompt(prompt.text ?? "", config)
-          await ctx.session.prompt({
-            ...prompt,
-            sessionID,
-            text,
-            delivery,
-          })
-        },
+    let commandRegistration: { dispose: () => Promise<void> } | undefined
+    let toolRegistration: { dispose: () => Promise<void> } | undefined
+    try {
+      commandRegistration = await ctx.command.transform((editor) => {
+        editor.add({
+          name: "swarmi",
+          description: "Run a task through the Swarmi reviewer fleet loop",
+          execute: async ({ sessionID, prompt, delivery }) => {
+            const config = await loadConfig(ctx)
+            const text = buildOrchestratorPrompt(prompt.text ?? "", config)
+            await ctx.session.prompt({
+              ...prompt,
+              sessionID,
+              text,
+              delivery,
+            })
+          },
+        })
       })
-    })
 
-    const toolRegistration = await ctx.tool.transform((editor) => {
-      editor.add({
-        name: "swarmi_review",
-        description:
-          'Run the Swarmi reviewer fleet on the current uncommitted changes (staged + unstaged vs HEAD, plus untracked files). mode="core" runs the fast 4-reviewer gate, mode="full" runs all enabled reviewers, mode="only" reruns the reviewer ids from the previous FAILED line. Returns a verdict table and the BLOCK findings.',
-        input: REVIEW_TOOL_INPUT as any,
-        execute: async (input: any, toolContext: any) => {
-          const outcome = await engine.review({
-            mode: input?.mode,
-            only: Array.isArray(input?.only) ? input.only : undefined,
-            focus: typeof input?.focus === "string" ? input.focus : undefined,
-            sessionID: toolContext?.sessionID,
-          })
-          return {
-            content: outcome.summary,
-            metadata: {
-              runId: outcome.state.runId,
-              passed: outcome.state.passed === true,
-              approve: outcome.state.approve,
-              block: outcome.state.block,
-              missing: outcome.state.missing,
-              failed: outcome.state.failed,
-            },
-          }
-        },
+      toolRegistration = await ctx.tool.transform((editor) => {
+        editor.add({
+          name: "swarmi_review",
+          description:
+            'Run the Swarmi reviewer fleet on the current uncommitted changes (staged + unstaged vs HEAD, plus untracked files). mode="core" runs the fast 4-reviewer gate, mode="full" runs all enabled reviewers, mode="only" reruns the reviewer ids from the previous FAILED line. Returns a verdict table and the BLOCK findings.',
+          input: REVIEW_TOOL_INPUT as any,
+          execute: async (input: any, toolContext: any) => {
+            const outcome = await engine.review({
+              mode: input?.mode,
+              only: Array.isArray(input?.only) ? input.only : undefined,
+              focus: typeof input?.focus === "string" ? input.focus : undefined,
+              sessionID: toolContext?.sessionID,
+            })
+            return {
+              content: outcome.summary,
+              metadata: {
+                runId: outcome.state.runId,
+                passed: outcome.state.passed === true,
+                approve: outcome.state.approve,
+                block: outcome.state.block,
+                missing: outcome.state.missing,
+                failed: outcome.state.failed,
+              },
+            }
+          },
+        })
       })
-    })
-
-    return async () => {
+    } catch (error) {
+      // Do not leave a half-registered plugin (RPC contract, commands or tools) behind.
       try {
-        await commandRegistration.dispose()
+        await toolRegistration?.dispose()
       } catch {}
       try {
-        await toolRegistration.dispose()
+        await commandRegistration?.dispose()
+      } catch {}
+      try {
+        await rpcRegistration?.dispose()
+      } catch {}
+      try {
+        await engine.dispose()
+      } catch {}
+      throw error
+    }
+
+    return async () => {
+      // Stop reviewers first so an in-flight run does not keep spawning sessions
+      // after the plugin is reloaded or disabled.
+      try {
+        await engine.dispose()
+      } catch {}
+      try {
+        await commandRegistration?.dispose()
+      } catch {}
+      try {
+        await toolRegistration?.dispose()
       } catch {}
       try {
         await rpcRegistration?.dispose()

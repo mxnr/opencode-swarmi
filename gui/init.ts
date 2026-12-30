@@ -1,5 +1,14 @@
+// `@opencode/plugin` and `@opencode/ui` are host-provided modules from the Desktop GUI plugin contract.
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
+
+// Ambient host helpers available to window plugins (see the Desktop GUI plugin contract):
+// `task` is provided by the host; `task.wait(seconds)` waits on the host frame clock.
+declare const task: {
+  spawn(callback: () => void | Promise<void>): { cancel(): void }
+  wait(seconds?: number): Promise<number>
+  readonly signal: { readonly aborted: boolean }
+}
 
 interface AgentView {
   id: string
@@ -64,27 +73,13 @@ const BADGE: Record<string, string> = {
   running: "accent",
 }
 
-/** Deep-merge a config patch over the cached config so the settings page can render immediately. */
-function mergePatch(base: any, patch: any): any {
-  if (!patch || typeof patch !== "object") return base
-  const next = { ...base }
-  for (const [key, value] of Object.entries(patch)) {
-    if (key === "reviewers" && value && typeof value === "object") {
-      next.reviewers = { ...(base.reviewers ?? {}) }
-      for (const [rid, rv] of Object.entries(value as any)) {
-        next.reviewers[rid] = { ...(next.reviewers[rid] ?? {}), ...(rv as any) }
-      }
-    } else {
-      next[key] = value
-    }
-  }
-  return next
-}
-
 export default plugin.defineWindow((ctx: any) => {
   const Server = ctx.GetService("Server")
   const Models = ctx.GetService("Models")
+  // `changed` drives the live panel (and its spinner animation); `configChanged`
+  // drives the settings page so progress ticks do not rebuild the settings rows.
   const changed = ctx.CreateSignal()
+  const configChanged = ctx.CreateSignal()
 
   let state: StateView | null = null
   let stateRaw = ""
@@ -92,7 +87,7 @@ export default plugin.defineWindow((ctx: any) => {
   let configRaw = ""
   let configError = ""
   let tick = 0
-  let pollCount = 0
+  let lastConfigPoll = 0
 
   /** RpcAsync returns the parsed HTTP body; server RPC responses wrap the method output in `output`. */
   function rpcOutput(res: any): any {
@@ -102,13 +97,26 @@ export default plugin.defineWindow((ctx: any) => {
     return json
   }
 
+  /** Bound every Swarmi RPC so a hung server call cannot freeze the poll loop or the config queue. */
+  function rpcWithTimeout(method: string, input: unknown, ms = 15_000): Promise<any> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`RPC ${method} timed out after ${ms}ms`)), ms)
+    })
+    // `Promise.resolve().then` turns a synchronous throw from RpcAsync into a rejection too.
+    const call = Promise.resolve().then(() => Server.RpcAsync("swarmi", method, input))
+    return Promise.race([call, timeout]).finally(() => {
+      if (timer) clearTimeout(timer)
+    })
+  }
+
   async function refreshState(): Promise<boolean> {
     try {
-      const res = await Server.RpcAsync("swarmi", "getState", {})
+      const res = await rpcWithTimeout("getState", {})
       const out = rpcOutput(res)
       if (out && typeof out.state === "string" && out.state !== stateRaw) {
+        const parsed = JSON.parse(out.state)
         stateRaw = out.state
-        const parsed = JSON.parse(stateRaw)
         state = parsed && typeof parsed === "object" ? (parsed as StateView) : null
         return true
       }
@@ -118,35 +126,77 @@ export default plugin.defineWindow((ctx: any) => {
     return false
   }
 
-  async function refreshConfig(): Promise<void> {
-    try {
-      const res = await Server.RpcAsync("swarmi", "getConfig", {})
-      const out = rpcOutput(res)
-      if (out && typeof out.config === "string" && out.config !== configRaw) {
-        configRaw = out.config
-        config = JSON.parse(configRaw)
-        changed.Fire()
-      }
-    } catch {
-      // Ignore; settings page shows what it has.
-    }
+  type ConfigPatch = Record<string, any> | ((current: any) => Record<string, any> | null)
+
+  // Config reads and patches share one FIFO queue: a periodic refresh can never
+  // land after a newer save and overwrite it, and functional patches (core
+  // switches) always resolve against the latest applied config.
+  let configQueue: Promise<void> = Promise.resolve()
+  function enqueueConfig(work: () => Promise<void>): Promise<void> {
+    const task = configQueue.then(work, work)
+    configQueue = task.then(
+      () => undefined,
+      () => undefined,
+    )
+    return task
   }
 
-  async function patchConfig(patch: unknown): Promise<void> {
-    try {
-      const res = await Server.RpcAsync("swarmi", "setConfig", { config: JSON.stringify(patch) })
-      const out = rpcOutput(res)
-      if (out && typeof out.config === "string") {
-        configRaw = out.config
-        config = JSON.parse(configRaw)
-        configError = ""
-      } else {
-        configError = res?.error || res?.json?.error?.message || res?.json?.error || `setConfig failed (${res?.status ?? "?"})`
+  function refreshConfig(): Promise<void> {
+    lastConfigPoll = Date.now()
+    return enqueueConfig(async () => {
+      try {
+        const res = await rpcWithTimeout("getConfig", {})
+        const out = rpcOutput(res)
+        if (out && typeof out.config === "string") {
+          let changed = false
+          if (out.config !== configRaw) {
+            const parsed = JSON.parse(out.config)
+            configRaw = out.config
+            config = parsed
+            changed = true
+          }
+          if (configError) {
+            configError = ""
+            changed = true
+          }
+          if (changed) configChanged.Fire()
+        } else {
+          throw new Error(res?.error || res?.json?.error?.message || res?.json?.error || `getConfig failed (${res?.status ?? "?"})`)
+        }
+      } catch (error: any) {
+        // Keep the last good config, but surface why the page is still empty and clear stale save errors on retry.
+        if (!config) {
+          configError = `Could not load settings: ${error?.message ?? String(error)}`
+          configChanged.Fire()
+        }
       }
-    } catch (error: any) {
-      configError = error?.message ?? String(error)
-    }
-    changed.Fire()
+    })
+  }
+
+  function patchConfig(patch: ConfigPatch): Promise<void> {
+    return enqueueConfig(async () => {
+      const resolved = typeof patch === "function" ? patch(config) : patch
+      if (!resolved) {
+        configError = "Core must contain at least one reviewer"
+        configChanged.Fire()
+        return
+      }
+      try {
+        const res = await rpcWithTimeout("setConfig", { config: JSON.stringify(resolved) })
+        const out = rpcOutput(res)
+        if (out && typeof out.config === "string") {
+          const parsed = JSON.parse(out.config)
+          configRaw = out.config
+          config = parsed
+          configError = ""
+        } else {
+          configError = res?.error || res?.json?.error?.message || res?.json?.error || `setConfig failed (${res?.status ?? "?"})`
+        }
+      } catch (error: any) {
+        configError = error?.message ?? String(error)
+      }
+      configChanged.Fire()
+    })
   }
 
   task.spawn(async () => {
@@ -158,8 +208,7 @@ export default plugin.defineWindow((ctx: any) => {
       await refreshState()
       const running = state?.status === "running"
       if (running) tick = (tick + 1) % SPIN.length
-      pollCount += 1
-      if (pollCount % 10 === 0) await refreshConfig()
+      if (Date.now() - lastConfigPoll > 10_000) await refreshConfig()
       if (running || before !== stateRaw) changed.Fire()
       await task.wait(running ? 0.14 : 0.9)
     }
@@ -246,18 +295,33 @@ export default plugin.defineWindow((ctx: any) => {
   }
 
   function settings(view: any): any {
-    return view.Memo("swarmi.settings", `${changed.Version()}`, () => {
+    return view.Memo("swarmi.settings", `${configChanged.Version()}`, () => {
       if (!config) {
-        return ui.col({ gap: 8, pad: 12 }, [ui.text("Loading Swarmi settings…", { color: "text-weak" })])
+        const loading: any[] = [ui.text("Loading Swarmi settings…", { color: "text-weak" })]
+        if (configError) loading.push(ui.text(configError, { color: "status-danger", size: 12, wrap: true }))
+        return ui.col({ gap: 8, pad: 12 }, loading)
       }
-      const entries: any[] = Models.List() as any[]
+      const entries: any[] = (Models.List() as any[]) ?? []
       const modelOptions: any[] = [{ value: "", label: "— inherit / default —" }]
       const seen = new Set<string>()
       for (const m of entries) {
-        const value = `${m.providerId}/${m.modelId}`
+        if (m?.enabled === false) continue
+        const providerID = String(m?.providerId ?? m?.providerID ?? "")
+        const modelID = String(m?.modelId ?? m?.modelID ?? m?.id ?? "")
+        if (!providerID || !modelID) continue
+        const value = `${providerID}/${modelID}`
         if (seen.has(value)) continue
         seen.add(value)
         modelOptions.push({ value, label: value })
+      }
+      // Keep variant-qualified values selectable: Models.List() only lists base model ids.
+      for (const rc of Object.values<any>(config.reviewers ?? {})) {
+        const model = rc?.model
+        if (!model?.providerID || !model?.id || !model?.variant) continue
+        const value = `${model.providerID}/${model.id}#${model.variant}`
+        if (seen.has(value)) continue
+        seen.add(value)
+        modelOptions.push({ value, label: `${model.providerID}/${model.id} (${model.variant})` })
       }
       const core: string[] = Array.isArray(config.core) ? config.core : []
       const rows: any[] = []
@@ -298,8 +362,12 @@ export default plugin.defineWindow((ctx: any) => {
                 key: `swarmi.enabled.${reviewer.id}`,
                 checked: rc.enabled !== false,
                 onChange: view.Handler(async (event: any) => {
-                  const checked = typeof event?.checked === "boolean" ? event.checked : !(rc.enabled !== false)
-                  await patchConfig({ reviewers: { [reviewer.id]: { enabled: checked } } })
+                  const requested = typeof event?.checked === "boolean" ? event.checked : null
+                  await patchConfig((current: any) => {
+                    const latest = current?.reviewers?.[reviewer.id]
+                    const next = requested !== null ? requested : !(latest?.enabled !== false)
+                    return { reviewers: { [reviewer.id]: { enabled: next } } }
+                  })
                 }),
               }),
               ui.text("core", { size: 11, color: "text-faint" }),
@@ -307,11 +375,13 @@ export default plugin.defineWindow((ctx: any) => {
                 key: `swarmi.core.${reviewer.id}`,
                 checked: inCore,
                 onChange: view.Handler(async () => {
-                  const nextCore = new Set(core)
-                  if (nextCore.has(reviewer.id)) nextCore.delete(reviewer.id)
-                  else nextCore.add(reviewer.id)
-                  if (nextCore.size === 0) return
-                  await patchConfig({ core: Array.from(nextCore) })
+                  await patchConfig((current: any) => {
+                    const nextCore = new Set<string>(Array.isArray(current?.core) ? current.core : [])
+                    if (nextCore.has(reviewer.id)) nextCore.delete(reviewer.id)
+                    else nextCore.add(reviewer.id)
+                    if (nextCore.size === 0) return null
+                    return { core: Array.from(nextCore) }
+                  })
                 }),
               }),
             ]),

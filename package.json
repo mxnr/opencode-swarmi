@@ -1,7 +1,7 @@
 {
   "name": "opencode-swarmi",
   "version": "0.1.0",
-  "description": "Mini reviewer swarm for OpenCode — ten reviewer robots, core/full gates, live TUI and Desktop status",
+  "description": "Mini reviewer swarm for OpenCode \u2014 ten reviewer robots, core/full gates, live TUI and Desktop status",
   "type": "module",
   "license": "MIT",
   "author": "mxnr",
@@ -41,8 +41,15 @@
     "src",
     "gui",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs"
   ],
+  "scripts": {
+    "test": "node --experimental-transform-types --test tests/*.test.ts"
+  },
+  "engines": {
+    "node": ">=22.7"
+  },
   "dependencies": {
     "@opencode/plugin": "^2.7.0"
   },
