@@ -601,3 +601,59 @@ test("plugin options cannot change agent or reviewer instructions", async () => 
   assert.equal(cfg.reviewers["rv-security"].name, "security")
   assert.deepEqual(cfg.reviewers["rv-security"].model, { providerID: "opt", id: "m" })
 })
+
+test("createOnly refuses existing or reserved reviewer ids and is never persisted in the overlay", async () => {
+  const ctx = makeCtx()
+  await applyConfigPatch(
+    ctx,
+    JSON.stringify({ reviewers: { "rv-docs": { createOnly: true, name: "docs", lens: "Check docs." } } }),
+  )
+  let cfg = await loadConfig(ctx)
+  assert.equal(cfg.reviewers["rv-docs"].custom, true)
+  assert.equal(cfg.reviewers["rv-docs"].lens, "Check docs.")
+  assert.equal("createOnly" in ((ctx.store.get(CONFIG_KEY) as any).reviewers["rv-docs"] ?? {}), false)
+
+  await assert.rejects(
+    () => applyConfigPatch(ctx, JSON.stringify({ reviewers: { "rv-docs": { createOnly: true, lens: "Again." } } })),
+    /already exists/,
+  )
+  await assert.rejects(
+    () => applyConfigPatch(ctx, JSON.stringify({ reviewers: { security: { createOnly: true, lens: "X" } } })),
+    /already used or reserved/,
+  )
+  await assert.rejects(
+    () => applyConfigPatch(ctx, JSON.stringify({ reviewers: { "rv-api": { createOnly: true, lens: "X" } } })),
+    /already used or reserved/,
+  )
+  await assert.rejects(
+    () => applyConfigPatch(ctx, JSON.stringify({ reviewers: { "rv-docs": { createOnly: "yes", lens: "X" } } })),
+    /createOnly must be boolean/,
+  )
+  // A normal update (no createOnly) still edits the existing custom reviewer.
+  await assert.doesNotReject(() =>
+    applyConfigPatch(ctx, JSON.stringify({ reviewers: { "rv-docs": { lens: "Updated." } } })),
+  )
+  cfg = await loadConfig(ctx)
+  assert.equal(cfg.reviewers["rv-docs"].lens, "Updated.")
+})
+
+test("updateOnly refuses to resurrect a removed custom reviewer and is not persisted", async () => {
+  const ctx = makeCtx()
+  await applyConfigPatch(ctx, JSON.stringify({ reviewers: { "rv-docs": { lens: "Docs." } } }))
+  await applyConfigPatch(ctx, JSON.stringify({ reviewers: { "rv-docs": null } }))
+  await assert.rejects(
+    () => applyConfigPatch(ctx, JSON.stringify({ reviewers: { "rv-docs": { updateOnly: true, lens: "Stale." } } })),
+    /no longer exists/,
+  )
+  await assert.rejects(
+    () => applyConfigPatch(ctx, JSON.stringify({ reviewers: { "rv-new": { updateOnly: true, lens: "X" } } })),
+    /no longer exists/,
+  )
+  await applyConfigPatch(
+    ctx,
+    JSON.stringify({ reviewers: { correctness: { updateOnly: true, lens: "Custom lens." } } }),
+  )
+  const cfg = await loadConfig(ctx)
+  assert.equal(cfg.reviewers["rv-correctness"].lens, "Custom lens.")
+  assert.equal("updateOnly" in ((ctx.store.get(CONFIG_KEY) as any).reviewers["rv-correctness"] ?? {}), false)
+})

@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
-import { resolveReviewerKey } from "./config.ts"
+import { isValidCustomId, resolveReviewerKey } from "./config.ts"
 import { SwarmiRpc } from "./rpc.ts"
 
 type FleetStatus = "queued" | "working" | "approve" | "block" | "error"
@@ -364,6 +364,214 @@ export default Plugin.define({
       }
     }
 
+    function escapeLensText(text: string): string {
+      return text.replace(/\\/g, "\\\\").replace(/\n/g, "\\n")
+    }
+
+    function unescapeLensText(text: string): string {
+      let out = ""
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]!
+        if (ch === "\\" && i + 1 < text.length) {
+          const next = text[i + 1]!
+          if (next === "n") {
+            out += "\n"
+            i += 1
+            continue
+          }
+          if (next === "\\") {
+            out += "\\"
+            i += 1
+            continue
+          }
+        }
+        out += ch
+      }
+      return out
+    }
+
+    async function manageAgent(args: string) {
+      const words = args.trim().split(/\s+/).filter(Boolean)
+      let action = (words[0] ?? "").toLowerCase()
+      const rest = action ? words.slice(1).join(" ") : ""
+      if (!action) {
+        const pick = await context.ui.dialog.select<string>({
+          title: "Swarmi · reviewer actions",
+          options: [
+            { title: "Add a custom reviewer", value: "add", description: "new agent with its own instructions" },
+            { title: "Edit a reviewer", value: "edit", description: "display name, title or instructions" },
+            { title: "Remove a custom reviewer", value: "remove", description: "delete a custom agent" },
+            { title: "Reset a built-in reviewer", value: "reset", description: "restore the shipped definition" },
+          ],
+        })
+        if (!pick) return
+        action = pick
+      }
+      if (!["add", "edit", "remove", "reset"].includes(action)) {
+        context.ui.toast.show({
+          message: "Swarmi: /swarmi-agent [add | edit <name> | remove <name> | reset <name>]",
+          variant: "info",
+        })
+        return
+      }
+      const cfg = await loadConfigForCommand()
+      if (!cfg) return
+      const reviewers = Object.entries<any>(cfg.reviewers ?? {})
+
+      async function pickReviewer(restInput: string): Promise<{ id: string; rc: any } | null> {
+        let id = restInput ? resolveReviewerKey(cfg, restInput) : null
+        if (!id) {
+          if (restInput) {
+            context.ui.toast.show({ message: `Swarmi: unknown reviewer "${restInput}"`, variant: "error" })
+            return null
+          }
+          const pick = await context.ui.dialog.select<string>({
+            title: "Swarmi · pick a reviewer",
+            options: reviewers.map(([rid, r]) => ({
+              title: `${r.name ?? rid}${r.custom ? " (custom)" : ""}`,
+              value: rid,
+              description: `${r.title ?? rid} · ${r.enabled === false ? "disabled" : "enabled"}`,
+            })),
+          })
+          if (!pick) return null
+          id = pick
+        }
+        return { id, rc: cfg.reviewers[id] }
+      }
+
+      if (action === "add") {
+        const idRaw = await context.ui.dialog.prompt({
+          title: "New reviewer · ID",
+          description: "Lowercase letters, digits and hyphens (e.g. rv-docs or a11y)",
+          placeholder: "rv-docs",
+        })
+        if (idRaw === undefined) return
+        const id = idRaw.trim().toLowerCase()
+        if (!isValidCustomId(id)) {
+          context.ui.toast.show({
+            message:
+              "Swarmi: reviewer id must be 2–32 lowercase letters, digits and single hyphens, and not a reserved name",
+            variant: "error",
+          })
+          return
+        }
+        if (Object.hasOwn(cfg.reviewers ?? {}, id) || resolveReviewerKey(cfg, id) !== null) {
+          context.ui.toast.show({
+            message: `Swarmi: reviewer id "${id}" is already used or reserved — pick a new id`,
+            variant: "error",
+          })
+          return
+        }
+        const name = await context.ui.dialog.prompt({
+          title: "New reviewer · display name",
+          description: "Shown in the sidebar and summaries (optional, defaults to the id without the rv- prefix)",
+          placeholder: "docs",
+        })
+        if (name === undefined) return
+        const title = await context.ui.dialog.prompt({
+          title: "New reviewer · title",
+          description: "Lens heading in prompts and settings (optional)",
+          placeholder: "documentation",
+        })
+        if (title === undefined) return
+        const lensRaw = await context.ui.dialog.prompt({
+          title: "New reviewer · instructions",
+          description: "What should this reviewer check? Use \\n for line breaks and \\\\ for a backslash.",
+          placeholder: "Check that docs and examples match the behaviour change.",
+        })
+        if (lensRaw === undefined) return
+        const lens = unescapeLensText(lensRaw.trim())
+        if (!lens.trim()) {
+          context.ui.toast.show({ message: "Swarmi: instructions are required for a custom reviewer", variant: "error" })
+          return
+        }
+        // createOnly makes the server refuse the save if the id was taken while the prompts were open.
+        const effectiveName = (name.trim() || id.replace(/^rv-/, "")).toLowerCase()
+        const nameClash =
+          Object.hasOwn(cfg.reviewers ?? {}, effectiveName) ||
+          Object.entries<any>(cfg.reviewers ?? {}).some(
+            ([rid, r]) => rid.toLowerCase() === effectiveName || String(r.name ?? "").toLowerCase() === effectiveName,
+          )
+        if (nameClash) {
+          context.ui.toast.show({
+            message: `Swarmi: display name "${effectiveName}" is already used — pick another name`,
+            variant: "error",
+          })
+          return
+        }
+        const entry: Record<string, unknown> = { createOnly: true, lens }
+        if (name.trim()) entry.name = name.trim()
+        if (title.trim()) entry.title = title.trim()
+        await applyConfigPatch({ reviewers: { [id]: entry } })
+        return
+      }
+
+      if (action === "edit") {
+        const target = await pickReviewer(rest)
+        if (!target) return
+        const field = await context.ui.dialog.select<string>({
+          title: `Swarmi · edit ${target.rc.name ?? target.id}`,
+          options: [
+            { title: "Instructions (lens)", value: "lens", description: target.rc.lens ?? "" },
+            { title: "Display name", value: "name", description: target.rc.name ?? target.id },
+            { title: "Title", value: "title", description: target.rc.title ?? "" },
+          ],
+        })
+        if (!field) return
+        const current = String(target.rc[field] ?? "")
+        const value = await context.ui.dialog.prompt({
+          title: `Swarmi · ${field} for ${target.rc.name ?? target.id}`,
+          description: field === "lens" ? "Use \\n for line breaks and \\\\ for a backslash." : "Enter the new value.",
+          placeholder: field === "lens" ? "What should this reviewer check?" : "",
+          value: field === "lens" ? escapeLensText(current) : current,
+        })
+        if (value === undefined) return
+        const next = field === "lens" ? unescapeLensText(value.trim()) : value.trim()
+        if (!next) {
+          context.ui.toast.show({
+            message: target.rc.custom
+              ? `Swarmi: ${field} cannot be empty — enter a value, or remove the reviewer with /swarmi-agent remove ${target.id}`
+              : `Swarmi: ${field} cannot be empty — use /swarmi-agent reset ${target.id} to restore shipped values`,
+            variant: "error",
+          })
+          return
+        }
+        // The prompts above can take a while; make sure the reviewer still exists before saving.
+        const fresh = await loadConfigForCommand()
+        if (!fresh) return
+        if (!fresh.reviewers || !Object.hasOwn(fresh.reviewers, target.id)) {
+          context.ui.toast.show({ message: `Swarmi: reviewer ${target.id} no longer exists`, variant: "error" })
+          return
+        }
+        await applyConfigPatch({ reviewers: { [target.id]: { updateOnly: true, [field]: next } } })
+        return
+      }
+
+      if (action === "remove" || action === "reset") {
+        const target = await pickReviewer(rest)
+        if (!target) return
+        if (action === "remove" && !target.rc.custom) {
+          context.ui.toast.show({ message: `Swarmi: ${target.id} is a built-in reviewer; use reset instead`, variant: "info" })
+          return
+        }
+        if (action === "reset" && target.rc.custom) {
+          context.ui.toast.show({ message: `Swarmi: ${target.id} is a custom reviewer; use remove instead`, variant: "info" })
+          return
+        }
+        const ok = await context.ui.dialog.confirm({
+          title: action === "remove" ? `Remove ${target.rc.name ?? target.id}?` : `Reset ${target.rc.name ?? target.id}?`,
+          message:
+            action === "remove"
+              ? "The custom reviewer is removed from the fleet and the core gate."
+              : "Name, title, instructions and model return to the shipped definition and the reviewer is enabled again.",
+          label: { confirm: action === "remove" ? "Remove" : "Reset", cancel: "Cancel" },
+        })
+        if (!ok) return
+        await applyConfigPatch({ reviewers: { [target.id]: null } })
+        return
+      }
+    }
+
     context.keymap.layer(() => ({
       mode: "global",
       priority: 10,
@@ -442,6 +650,16 @@ export default Plugin.define({
                 variant: "error",
               })
             }
+          },
+        },
+        {
+          id: "swarmi.agent",
+          title: "Swarmi: add or edit a reviewer",
+          group: "Swarmi",
+          palette: true,
+          slash: { name: "swarmi-agent", arguments: true },
+          run: async (input) => {
+            await manageAgent(input ?? "")
           },
         },
       ],

@@ -44,7 +44,7 @@ export type ConfigOverlay = Record<string, unknown>
 export const CONFIG_KEY = "swarmi.config"
 
 const CONFIG_KEYS = ["agent", "parallel", "timeoutMs", "minApproveRatio", "defaultModel", "core", "reviewers"] as const
-const REVIEWER_PATCH_KEYS = ["enabled", "model", "name", "title", "lens", "reset", "custom"] as const
+const REVIEWER_PATCH_KEYS = ["enabled", "model", "name", "title", "lens", "reset", "custom", "createOnly", "updateOnly"] as const
 /** Fields kept in the saved overlay (derived/validation-only fields are not persisted). */
 const OVERLAY_REVIEWER_FIELDS = ["enabled", "model", "name", "title", "lens", "reset"] as const
 
@@ -171,6 +171,12 @@ function mergeReviewerEntry(existing: ReviewerConfig, value: Record<string, unkn
   if ("custom" in value && typeof value.custom !== "boolean") {
     throw new Error(`reviewers.${key}.custom must be boolean`)
   }
+  if ("createOnly" in value && typeof value.createOnly !== "boolean") {
+    throw new Error(`reviewers.${key}.createOnly must be boolean`)
+  }
+  if ("updateOnly" in value && typeof value.updateOnly !== "boolean") {
+    throw new Error(`reviewers.${key}.updateOnly must be boolean`)
+  }
   const entry = cloneReviewer(existing)
   if ("enabled" in value) {
     if (typeof value.enabled !== "boolean") throw new Error(`reviewers.${key}.enabled must be boolean`)
@@ -271,6 +277,10 @@ export function mergeConfig(base: SwarmiConfig, patch: unknown): SwarmiConfig {
       const builtinId = normalizeReviewerId(key)
       if (builtinId) {
         if (!isObject(value)) throw new Error(`reviewers.${key} must be an object`)
+        // `createOnly: true` (Add reviewer flows) refuses to overwrite an existing or reserved reviewer id.
+        if (value.createOnly === true) {
+          throw new Error(`reviewer id "${key}" is already used or reserved — pick a new id`)
+        }
         // `reset: true` starts from the shipped definition, discarding option/overlay overrides first.
         const baseEntry = value.reset === true ? defaults[builtinId]! : next.reviewers[builtinId]!
         const merged = mergeReviewerEntry(baseEntry, value, key)
@@ -285,6 +295,14 @@ export function mergeConfig(base: SwarmiConfig, patch: unknown): SwarmiConfig {
         throw new Error(`unknown reviewer: ${key} (custom ids use lowercase letters, digits and hyphens)`)
       }
       if (!isObject(value)) throw new Error(`reviewers.${key} must be an object`)
+      if (value.createOnly === true && Object.hasOwn(next.reviewers, key)) {
+        throw new Error(`reviewer id "${key}" already exists — pick a new id`)
+      }
+      // `updateOnly: true` (Edit reviewer flows) refuses to resurrect a custom reviewer that was
+      // removed elsewhere while the editor was open.
+      if (value.updateOnly === true && !(Object.hasOwn(next.reviewers, key) && next.reviewers[key]!.custom)) {
+        throw new Error(`reviewer "${key}" no longer exists — it may have been removed elsewhere`)
+      }
       const existing = Object.hasOwn(next.reviewers, key) && next.reviewers[key]!.custom ? next.reviewers[key] : undefined
       const baseName = key.replace(/^rv-/, "")
       const seed: ReviewerConfig =

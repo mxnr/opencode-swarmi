@@ -82,6 +82,59 @@ export default plugin.defineWindow((ctx: any) => {
   let tick = 0
   let lastConfigPoll = 0
 
+  // Reviewer editor state. Editors are host-controlled text fields created once and filled when
+  // the editor opens. `editVersion` + `editError` balance re-renders between the settings page and
+  // the nested editor Memo (typing only invalidates the editor Memo, not the whole fleet list).
+  type ReviewerEdit = { id: string; isNew: boolean; token: number; snapshot: string } | null
+  let edit: ReviewerEdit = null
+  let editError = ""
+  let editSeq = 0
+  let editVersion = 0
+  let pendingDeleteToken: number | null = null
+  const editIdEditor = ctx.CreateEditor("")
+  const editNameEditor = ctx.CreateEditor("")
+  const editTitleEditor = ctx.CreateEditor("")
+  const editLensEditor = ctx.CreateEditor("")
+
+  const EDITOR_ID_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
+  // Built-in reviewer aliases accepted by the server (reserved, never valid custom ids) and
+  // JavaScript object keys the server refuses as custom ids.
+  const RESERVED_REVIEWER_ALIASES = new Set(["test", "async", "api", "compat", "error", "correct", "performance", "simple", "integr"])
+  const RESERVED_REVIEWER_KEYS = new Set([
+    "constructor",
+    "prototype",
+    "tostring",
+    "valueof",
+    "hasownproperty",
+    "isprototypeof",
+    "propertyisenumerable",
+    "tolocalestring",
+  ])
+
+  /** True when the server would resolve `id` to a built-in/existing reviewer or refuse it as reserved. */
+  function reviewerIdConflict(cfg: any, id: string, displayName = ""): boolean {
+    const bare = id.replace(/^rv-/, "")
+    if (RESERVED_REVIEWER_ALIASES.has(id) || RESERVED_REVIEWER_ALIASES.has(bare)) return true
+    if (RESERVED_REVIEWER_KEYS.has(id)) return true
+    const reviewers = cfg?.reviewers ?? {}
+    if (Object.hasOwn(reviewers, id)) return true
+    for (const [rid, rc] of Object.entries<any>(reviewers)) {
+      if (String(rc?.name ?? "").toLowerCase() === id) return true
+      // Built-in ids are rv-<name>; custom ids (e.g. rv-foo renamed to "bar") do not reserve "foo".
+      if (rc?.custom !== true && rid.replace(/^rv-/, "") === id) return true
+    }
+    // The default display name is the id without the rv- prefix; it must not collide with an
+    // existing reviewer id or display name either.
+    const effectiveName = (displayName || bare).toLowerCase()
+    if (effectiveName && effectiveName !== id) {
+      if (Object.hasOwn(reviewers, effectiveName)) return true
+      for (const [, rc] of Object.entries<any>(reviewers)) {
+        if (String(rc?.name ?? "").toLowerCase() === effectiveName) return true
+      }
+    }
+    return false
+  }
+
   /** RpcAsync returns the parsed HTTP body; server RPC responses wrap the method output in `output`. */
   function rpcOutput(res: any): any {
     if (!res || !res.ok) return null
@@ -146,6 +199,7 @@ export default plugin.defineWindow((ctx: any) => {
             const parsed = JSON.parse(out.config)
             configRaw = out.config
             config = parsed
+            syncEditWithConfig()
             changed = true
           }
           if (configError) {
@@ -183,6 +237,7 @@ export default plugin.defineWindow((ctx: any) => {
           config = parsed
           configError = ""
           presetError = ""
+          syncEditWithConfig()
         } else {
           configError = res?.error || res?.json?.error?.message || res?.json?.error || `setConfig failed (${res?.status ?? "?"})`
         }
@@ -232,6 +287,7 @@ export default plugin.defineWindow((ctx: any) => {
           configError = ""
           presetError = ""
           activePreset = id
+          syncEditWithConfig()
         } else {
           presetError = res?.error || res?.json?.error?.message || res?.json?.error || `applyPreset failed (${res?.status ?? "?"})`
         }
@@ -240,6 +296,198 @@ export default plugin.defineWindow((ctx: any) => {
       }
       configChanged.Fire()
     })
+  }
+
+  function fillEditor(id: string, rc: any): void {
+    editIdEditor.SetText(id)
+    editNameEditor.SetText(rc?.name ?? "")
+    editTitleEditor.SetText(rc?.title ?? "")
+    editLensEditor.SetText(rc?.lens ?? "")
+  }
+
+  /** Keep the open editor in sync with the effective config (external edits, preset switches, poll). */
+  function syncEditWithConfig(): void {
+    if (!edit) return
+    if (edit.isNew) return
+    const rc = config?.reviewers?.[edit.id]
+    if (!rc) {
+      edit = null
+      editError = ""
+      pendingDeleteToken = null
+      editVersion += 1
+      return
+    }
+    const snap = JSON.stringify([rc.name ?? "", rc.title ?? "", rc.lens ?? ""])
+    if (snap !== edit.snapshot) {
+      // The reviewer changed elsewhere (preset, TUI, another window): reload the form instead of
+      // letting a later Save overwrite the newer definition with stale text.
+      fillEditor(edit.id, rc)
+      edit = { ...edit, snapshot: snap }
+      editError = ""
+      pendingDeleteToken = null
+      editVersion += 1
+    }
+  }
+
+  function openReviewerEditor(id: string): void {
+    const rc = config?.reviewers?.[id]
+    if (!rc) return
+    fillEditor(id, rc)
+    edit = { id, isNew: false, token: ++editSeq, snapshot: JSON.stringify([rc.name ?? "", rc.title ?? "", rc.lens ?? ""]) }
+    editError = ""
+    pendingDeleteToken = null
+    editVersion += 1
+    configChanged.Fire()
+  }
+
+  function openNewReviewerEditor(): void {
+    fillEditor("", {})
+    edit = { id: "", isNew: true, token: ++editSeq, snapshot: "" }
+    editError = ""
+    pendingDeleteToken = null
+    editVersion += 1
+    configChanged.Fire()
+  }
+
+  function closeReviewerEditor(): void {
+    edit = null
+    editError = ""
+    pendingDeleteToken = null
+    editVersion += 1
+    configChanged.Fire()
+  }
+
+  function requestDeleteReviewer(token: number): void {
+    pendingDeleteToken = token
+    editVersion += 1
+    configChanged.Fire()
+  }
+
+  function cancelDeleteReviewer(): void {
+    pendingDeleteToken = null
+    editVersion += 1
+    configChanged.Fire()
+  }
+
+  /**
+   * Send a captured reviewer mutation through the config queue. `target.token` identifies the
+   * editor the action was built from, so a slow queue cannot make one click save another reviewer.
+   */
+  function mutateReviewer(
+    target: { id: string; token: number },
+    patch: unknown,
+    closeOnSuccess: boolean,
+  ): Promise<void> {
+    return enqueueConfig(async () => {
+      let ok = false
+      try {
+        const res = await rpcWithTimeout("setConfig", { config: JSON.stringify(patch) })
+        const out = rpcOutput(res)
+        if (out && typeof out.config === "string") {
+          const parsed = JSON.parse(out.config)
+          configRaw = out.config
+          config = parsed
+          configError = ""
+          presetError = ""
+          ok = true
+          if (closeOnSuccess && edit && edit.token === target.token) {
+            edit = null
+            editError = ""
+            if (pendingDeleteToken === target.token) pendingDeleteToken = null
+            editVersion += 1
+          }
+        } else {
+          const message = res?.error || res?.json?.error?.message || res?.json?.error || `setConfig failed (${res?.status ?? "?"})`
+          if (edit && edit.token === target.token) {
+            editError = message
+            editVersion += 1
+          } else {
+            configError = message
+          }
+        }
+      } catch (error: any) {
+        const message = error?.message ?? String(error)
+        if (edit && edit.token === target.token) {
+          editError = message
+          editVersion += 1
+        } else {
+          configError = message
+        }
+      }
+      if (pendingDeleteToken === target.token) pendingDeleteToken = null
+      if (ok) syncEditWithConfig()
+      configChanged.Fire()
+    })
+  }
+
+  let editorBusy = false
+  function saveReviewerEditor(): Promise<void> {
+    const current = edit
+    if (!current || editorBusy) return Promise.resolve()
+    const id = current.isNew ? editIdEditor.Text().trim().toLowerCase() : current.id
+    const name = editNameEditor.Text().trim()
+    const title = editTitleEditor.Text().trim()
+    const lens = editLensEditor.Text().trim()
+    let error = ""
+    if (current.isNew) {
+      if (!id) error = "Reviewer id is required"
+      else if (id.length < 2 || id.length > 32 || id === "rv" || !EDITOR_ID_RE.test(id)) {
+        error = "Use lowercase letters, digits and single hyphens (2–32 characters)"
+      } else if (reviewerIdConflict(config, id, name)) {
+        error = `Reviewer id "${id}" is already used or reserved (or its default name collides) — pick a new id or display name`
+      }
+    }
+    if (!error && !lens) error = "Instructions (lens) are required"
+    if (!error && !current.isNew && !name) error = "Display name cannot be empty (use Reset to default to restore the shipped one)"
+    if (!error && !current.isNew && !title) error = "Title cannot be empty (use Reset to default to restore the shipped one)"
+    if (error) {
+      editError = error
+      editVersion += 1
+      configChanged.Fire()
+      return Promise.resolve()
+    }
+    if (!current.isNew) {
+      // Send only the fields that changed, so editing a built-in's lens does not pin its shipped
+      // name/title into the saved overlay.
+      let snapshot: string[] = ["", "", ""]
+      try {
+        snapshot = JSON.parse(current.snapshot) as string[]
+      } catch {
+        snapshot = ["", "", ""]
+      }
+      const [oldName = "", oldTitle = "", oldLens = ""] = snapshot
+      const entry: Record<string, unknown> = {}
+      if (lens !== oldLens) entry.lens = lens
+      if (name !== oldName) entry.name = name
+      if (title !== oldTitle) entry.title = title
+      if (Object.keys(entry).length === 0) {
+        edit = null
+        editError = ""
+        pendingDeleteToken = null
+        editVersion += 1
+        configChanged.Fire()
+        return Promise.resolve()
+      }
+      entry.updateOnly = true
+      editorBusy = true
+      return mutateReviewer(current, { reviewers: { [id]: entry } }, true).finally(() => {
+        editorBusy = false
+      })
+    }
+    // createOnly makes the server refuse the save if the id appeared while the form was open.
+    const entry: Record<string, unknown> = { createOnly: true, lens }
+    if (name) entry.name = name
+    if (title) entry.title = title
+    editorBusy = true
+    return mutateReviewer(current, { reviewers: { [id]: entry } }, true).finally(() => {
+      editorBusy = false
+    })
+  }
+
+  function deleteOrResetReviewer(): Promise<void> {
+    const current = edit
+    if (!current || current.isNew) return Promise.resolve()
+    return mutateReviewer(current, { reviewers: { [current.id]: null } }, true)
   }
 
   task.spawn(async () => {
@@ -344,7 +592,10 @@ export default plugin.defineWindow((ctx: any) => {
   }
 
   function settings(view: any): any {
-    return view.Memo("swarmi.settings", `${configChanged.Version()}`, () => {
+    return view.Memo(
+      "swarmi.settings",
+      `${configChanged.Version()}`,
+      () => {
       if (!config) {
         const loading: any[] = [ui.text("Loading Swarmi settings…", { color: "text-weak" })]
         if (configError) loading.push(ui.text(configError, { color: "status-danger", size: 12, wrap: true }))
@@ -412,10 +663,146 @@ export default plugin.defineWindow((ctx: any) => {
       rows.push(ui.text("Reviewer fleet", { weight: "semibold", color: "text-strong" }))
       rows.push(
         ui.text(
-          "Pick the model each reviewer runs on, switch a reviewer off if you do not want it in the full gate, and mark which reviewers belong to the core gate. Custom reviewers can be added and their instructions edited through config (see README).",
+          "Pick the model each reviewer runs on, switch a reviewer off if you do not want it in the full gate, and mark which reviewers belong to the core gate. Use Edit to change a reviewer's name, title and instructions, or Add reviewer to create a custom agent.",
           { color: "text-weak", size: 12, wrap: true },
         ),
       )
+      // Add custom reviewers and edit instructions (name, title, lens) of any reviewer.
+      rows.push(
+        ui.row({ gap: 10, align: "center" }, [
+          ui.button({
+            key: "swarmi.addReviewer",
+            text: "Add reviewer",
+            size: "small",
+            variant: "outline",
+            onPress: view.Handler(() => openNewReviewerEditor()),
+          }),
+          ui.text("Create a custom reviewer with its own name, title and instructions.", {
+            size: 11,
+            color: "text-faint",
+            wrap: true,
+            grow: 1,
+          }),
+        ]),
+      )
+      const editing = edit
+      if (editing) {
+        // The editor is a nested memo keyed by the host editors' versions, so typing only rebuilds
+        // the form (not the whole fleet list), while external config changes refresh its fields.
+        const editorNode = view.Memo(
+          "swarmi.editor",
+          `${editVersion}:${editing.token}:${pendingDeleteToken === editing.token ? 1 : 0}:${editIdEditor.Version()}:${editNameEditor.Version()}:${editTitleEditor.Version()}:${editLensEditor.Version()}`,
+          () => {
+            const isNew = editing.isNew
+            const existing = isNew ? null : config.reviewers?.[editing.id]
+            const confirming = pendingDeleteToken === editing.token && !isNew
+            const deleteLabel = existing?.custom ? "Remove reviewer" : "Reset to default"
+            const editorNodes: any[] = [
+              ui.text(isNew ? "New reviewer" : `Edit ${existing?.name ?? editing.id}`, {
+                weight: "semibold",
+                color: "text-strong",
+              }),
+              ui.col({ gap: 4, w: "full" }, [
+                ui.text(isNew ? "ID (lowercase letters, digits, hyphens)" : "ID", { size: 11, color: "text-faint" }),
+                ui.field({
+                  key: "swarmi.editorForm.id",
+                  editor: editIdEditor,
+                  placeholder: "rv-docs or a11y",
+                  mono: true,
+                  w: "full",
+                  disabled: !isNew,
+                }),
+              ]),
+              ui.row({ gap: 10, w: "full", align: "start" }, [
+                ui.col({ gap: 4, grow: 1 }, [
+                  ui.text("Display name", { size: 11, color: "text-faint" }),
+                  ui.field({ key: "swarmi.editorForm.name", editor: editNameEditor, placeholder: "docs", w: "full" }),
+                ]),
+                ui.col({ gap: 4, grow: 1 }, [
+                  ui.text("Title (lens header)", { size: 11, color: "text-faint" }),
+                  ui.field({ key: "swarmi.editorForm.title", editor: editTitleEditor, placeholder: "documentation", w: "full" }),
+                ]),
+              ]),
+              ui.col({ gap: 4, w: "full" }, [
+                ui.text("Instructions (lens) — what this reviewer checks; the verdict format is added automatically", {
+                  size: 11,
+                  color: "text-faint",
+                }),
+                ui.field({
+                  key: "swarmi.editorForm.lens",
+                  editor: editLensEditor,
+                  placeholder: "Check that docs and examples match the behaviour change. BLOCK only when a user-facing instruction is now wrong.",
+                  multiline: true,
+                  minH: 130,
+                  w: "full",
+                  mono: true,
+                }),
+              ]),
+              ui.row({ gap: 8, align: "center", wrap: true }, [
+                ui.button({
+                  key: "swarmi.editorForm.save",
+                  text: "Save",
+                  size: "small",
+                  variant: "primary",
+                  onPress: view.Handler(async () => {
+                    await saveReviewerEditor()
+                  }),
+                }),
+                ui.button({
+                  key: "swarmi.editorForm.cancel",
+                  text: "Cancel",
+                  size: "small",
+                  variant: "ghost",
+                  onPress: view.Handler(() => closeReviewerEditor()),
+                }),
+                ...(!isNew && !confirming
+                  ? [
+                      ui.button({
+                        key: "swarmi.editorForm.delete",
+                        text: deleteLabel,
+                        size: "small",
+                        variant: "danger",
+                        onPress: view.Handler(() => requestDeleteReviewer(editing.token)),
+                      }),
+                    ]
+                  : []),
+                ...(confirming
+                  ? [
+                      ui.text(
+                        existing?.custom
+                          ? `Remove "${existing?.name ?? editing.id}"? Its instructions are deleted.`
+                          : `Reset "${existing?.name ?? editing.id}" to the shipped definition? Name, title, instructions and model overrides are cleared and the reviewer is enabled again.`,
+                        { size: 11, color: "text-weak", wrap: true, grow: 1 },
+                      ),
+                      ui.button({
+                        key: "swarmi.editorForm.deleteConfirm",
+                        text: existing?.custom ? "Confirm remove" : "Confirm reset",
+                        size: "small",
+                        variant: "danger",
+                        onPress: view.Handler(async () => {
+                          await deleteOrResetReviewer()
+                        }),
+                      }),
+                      ui.button({
+                        key: "swarmi.editorForm.deleteCancel",
+                        text: "Keep",
+                        size: "small",
+                        variant: "ghost",
+                        onPress: view.Handler(() => cancelDeleteReviewer()),
+                      }),
+                    ]
+                  : []),
+              ]),
+              ...(editError ? [ui.text(editError, { color: "status-danger", size: 12, wrap: true })] : []),
+            ]
+            return ui.frame(
+              { direction: "col", w: "full", px: 12, py: 12, gap: 10, fill: "surface-1", radius: 8 },
+              editorNodes,
+            ) as any
+          },
+        ) as any
+        if (editorNode) rows.push(editorNode)
+      }
       if (configError) rows.push(ui.text(`Save failed: ${configError}`, { color: "status-danger", size: 12, wrap: true }))
       for (const [reviewerId, rcRaw] of Object.entries<any>(config.reviewers ?? {})) {
         const reviewer = {
@@ -472,12 +859,22 @@ export default plugin.defineWindow((ctx: any) => {
                   })
                 }),
               }),
+              ui.button({
+                key: `swarmi.rowEdit.${reviewer.id}`,
+                text: "Edit",
+                size: "small",
+                variant: "ghost",
+                help: "Edit name, title and instructions",
+                onPress: view.Handler(() => openReviewerEditor(reviewer.id)),
+              }),
             ]),
           ),
         )
       }
+
       return ui.col({ gap: 10, pad: 12, w: "full" }, rows)
-    }) as any
+      },
+    ) as any
   }
 
   ctx.AddPanel({
@@ -494,7 +891,7 @@ export default plugin.defineWindow((ctx: any) => {
   ctx.AddSettingsPage({
     id: "swarmi",
     title: "Swarmi",
-    description: "Presets, reviewer models, core gate and enabled reviewers",
+    description: "Presets, reviewers and their instructions, models, core gate and toggles",
     icon: "swarmi:robot",
     render: (view: any) => settings(view),
   })
