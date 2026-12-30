@@ -101,7 +101,7 @@ export const CREDENTIAL_READ_PATTERNS = [
   "*.p12",
   "*.pfx",
   "*.secret",
-  "id_rsa*",
+  "id_rsa*", // sensitive SSH key glob, excluded from review diffs and prompts
   "id_ed25519*",
   "id_ecdsa*",
   "id_dsa*",
