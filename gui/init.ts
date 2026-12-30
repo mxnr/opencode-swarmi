@@ -614,14 +614,15 @@ export default plugin.defineWindow((ctx: any) => {
         seen.add(value)
         modelOptions.push({ value, label: value })
       }
-      // Keep variant-qualified values selectable: Models.List() only lists base model ids.
+      // Ensure every configured reviewer model is selectable and visible even if Models.List()
+      // omits it (variants, or models not in the current provider list).
       for (const rc of Object.values<any>(config.reviewers ?? {})) {
         const model = rc?.model
-        if (!model?.providerID || !model?.id || !model?.variant) continue
-        const value = `${model.providerID}/${model.id}#${model.variant}`
+        if (!model?.providerID || !model?.id) continue
+        const value = `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
         if (seen.has(value)) continue
         seen.add(value)
-        modelOptions.push({ value, label: `${model.providerID}/${model.id} (${model.variant})` })
+        modelOptions.push({ value, label: model.variant ? `${model.providerID}/${model.id} (${model.variant})` : value })
       }
       const core: string[] = Array.isArray(config.core) ? config.core : []
       const rows: any[] = []
@@ -826,7 +827,7 @@ export default plugin.defineWindow((ctx: any) => {
                 key: `swarmi.model.${reviewer.id}`,
                 value: current,
                 options: modelOptions,
-                w: 230,
+                w: 270,
                 onChange: view.Handler(async (event: any) => {
                   const value = event?.value ?? ""
                   await patchConfig({ reviewers: { [reviewer.id]: { model: value === "" ? null : value } } })
