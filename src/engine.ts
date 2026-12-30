@@ -173,6 +173,11 @@ export class SwarmiEngine {
         // A run left "running" in storage can never finish (the process that
         // owned it is gone). Reconcile it so UIs do not spin forever.
         for (const agent of state.agents) {
+          if (agent.sessionID) {
+            // Best-effort cleanup of reviewer sessions orphaned by the crash/reload.
+            const staleSession = agent.sessionID
+            await settleWithin(() => this.ctx.session.remove({ sessionID: staleSession }))
+          }
           if (agent.status === "queued" || agent.status === "working") {
             agent.status = "error"
             agent.error = "interrupted by restart"

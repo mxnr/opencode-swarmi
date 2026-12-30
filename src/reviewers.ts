@@ -183,28 +183,28 @@ export function buildReviewerPrompt(def: ReviewerDef, focus?: string, changeSet?
  * BLOCK); a missing `FINDINGS:` section or no verdict line yields null, which
  * the engine reports as an error instead of treating it as approval.
  */
-/** Strip blockquote and markdown heading/emphasis decoration from a header line; leading spaces are kept so diff context lines never match. */
-function headerText(line: string): string {
+/** Strip Markdown blockquote markers so `> VERDICT: ...` is readable; other prefixes are matched explicitly below. */
+function normalizeHeaderLine(line: string): string {
   let text = line
   while (text.startsWith(">")) text = text.slice(1).replace(/^[ \t]/, "")
-  return text.replace(/^(?:[*_`#]+[ \t]*)+/, "")
+  return text
 }
 
+// A standalone verdict line, optionally wrapped in Markdown emphasis/heading/backtick decoration.
+// Leading whitespace, bullets (`-`) and diff prefixes (`+`) are not accepted; trailing prose is rejected.
+const VERDICT_LINE = /^(?:[*_`#]+[ \t]*)?VERDICT[*_`]*\s*:\s*[*_`]*\s*(APPROVE|BLOCK)\s*[*_`]*$/i
+const FINDINGS_LINE = /^(?:[*_`#]+[ \t]*)?FINDINGS[*_`]*\s*:/i
+
 function verdictFromLines(lines: string[]): "APPROVE" | "BLOCK" | null {
-  let findingsIndex = -1
-  for (let i = 0; i < lines.length; i++) {
-    if (/^FINDINGS\s*:/.test(headerText(lines[i]!))) {
-      findingsIndex = i
-      break
-    }
-  }
-  if (findingsIndex < 0) return null
+  let hasFindings = false
   const found = new Set<string>()
-  for (const line of lines.slice(0, findingsIndex)) {
-    const m = /^VERDICT\s*:\s*[*_`]*\s*(APPROVE|BLOCK)\b/i.exec(headerText(line))
+  for (const line of lines) {
+    const normalized = normalizeHeaderLine(line)
+    if (FINDINGS_LINE.test(normalized)) hasFindings = true
+    const m = VERDICT_LINE.exec(normalized)
     if (m) found.add(m[1]!.toUpperCase())
   }
-  if (found.size === 0) return null
+  if (!hasFindings || found.size === 0) return null
   if (found.has("BLOCK")) return "BLOCK"
   return "APPROVE"
 }
@@ -212,30 +212,32 @@ function verdictFromLines(lines: string[]): "APPROVE" | "BLOCK" | null {
 /**
  * Parse the reviewer's verdict from its final message (fail closed).
  *
- * The verdict header is the text before the first `FINDINGS:` line, outside
- * fenced code blocks. The protocol puts `VERDICT: APPROVE|BLOCK` there, so
- * anything quoted later from the diff or tool output — even a line that looks
- * like `VERDICT: APPROVE` — cannot influence the result. Lines that start
- * with diff/bullet markers (`-`, `+`, leading space) are never verdict lines.
- *
- * A header with a verdict line plus a `FINDINGS:` section yields APPROVE or
- * BLOCK. Any `BLOCK` in the header wins (conflicting lines fail closed to
- * BLOCK); a missing `FINDINGS:` section or no verdict line yields null, which
- * the engine reports as an error instead of treating it as approval.
- *
- * Some models wrap the whole report in a code fence (with or without a
- * preamble); when the strict pass finds nothing, the contents of fenced
- * blocks are parsed with the same anchored rules.
+ * - A standalone `VERDICT: BLOCK` line anywhere in the message (even inside a
+ *   code fence) is authoritative: a blocking report can never be downgraded or
+ *   flipped by quoting.
+ * - Otherwise the verdict and a `FINDINGS:` header must both appear outside
+ *   fenced code blocks as standalone lines. Quoted diff lines (leading space,
+ *   `+`, `-`, indented prose) are not verdict lines.
+ * - When a model wraps its whole report in a single code fence (optionally
+ *   with preamble/trailing text), one fenced block is also accepted; two or
+ *   more blocks with no unfenced verdict are ambiguous and treated as missing.
+ * - Any BLOCK wins over APPROVE; no verdict is null, which the engine reports
+ *   as an error instead of treating it as approval.
  */
 export function parseVerdict(text: string): "APPROVE" | "BLOCK" | null {
   const raw = String(text ?? "")
-  // Preferred: verdict lines outside fenced code blocks (so quoted blocks never count).
+  for (const line of raw.split(/\r?\n/)) {
+    const m = VERDICT_LINE.exec(normalizeHeaderLine(line))
+    if (m && m[1]!.toUpperCase() === "BLOCK") return "BLOCK"
+  }
+  // Preferred: verdict lines outside fenced code blocks.
   const unfenced = raw.replace(/```[\s\S]*?```/g, "\n").replace(/~~~[\s\S]*?~~~/g, "\n")
   const strict = verdictFromLines(unfenced.split(/\r?\n/))
   if (strict) return strict
-  // Fallback: the report itself is wrapped in one or more code fences.
-  for (const match of raw.matchAll(/(?:```|~~~)[^\n]*\n([\s\S]*?)(?:```|~~~)/g)) {
-    const inner = verdictFromLines((match[1] ?? "").split(/\r?\n/))
+  // Fallback: the report itself is wrapped in a single code fence.
+  const blocks = [...raw.matchAll(/(?:```|~~~)[^\n]*\n([\s\S]*?)(?:```|~~~)/g)]
+  if (blocks.length === 1) {
+    const inner = verdictFromLines((blocks[0]![1] ?? "").split(/\r?\n/))
     if (inner) return inner
   }
   return null

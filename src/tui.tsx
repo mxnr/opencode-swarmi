@@ -332,8 +332,8 @@ export default Plugin.define({
       const seen = new Set<string>()
       for (const m of models) {
         if (m?.enabled === false) continue
-        const providerID = String(m.providerID ?? "")
-        const modelID = String(m.modelID ?? m.id ?? "")
+        const providerID = String(m.providerId ?? m.providerID ?? "")
+        const modelID = String(m.modelId ?? m.modelID ?? m.id ?? "")
         if (!providerID || !modelID) continue
         const value = `${providerID}/${modelID}`
         if (seen.has(value)) continue

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
-import { lstatSync, readFileSync, realpathSync } from "node:fs"
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs"
 import { readdir } from "node:fs/promises"
-import { basename, dirname, join, relative } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 
 export interface ChangeSet {
   /** Worktree root the change set is relative to. */
@@ -32,7 +32,7 @@ const MAX_UNTRACKED_BYTES = 2 * 1024 * 1024
 const MAX_STATUS_CHARS = 4_000
 const MAX_UNTRACKED_LISTED = 50
 const MAX_OMITTED_LISTED = 50
-const MAX_SYMLINK_ENTRIES = 150_000
+const MAX_SYMLINK_ENTRIES = 1_000_000
 /** More symlinks than this would explode the read-deny rule list; fail closed instead. */
 const MAX_SYMLINKS = 2_000
 const GIT_TIMEOUT_MS = 15_000
@@ -53,6 +53,14 @@ const GIT_HARDENING = [
   "diff.external=",
   "-c",
   "diff.renames=true",
+  "-c",
+  "diff.renameLimit=10000",
+  "-c",
+  "merge.renameLimit=10000",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "diff.noprefix=false",
   "-c",
   "core.pager=cat",
 ]
@@ -83,6 +91,11 @@ function gitEnv(): Record<string, string | undefined> {
 export const CREDENTIAL_READ_PATTERNS = [
   "*.env",
   "*.env.*",
+  ".env",
+  ".env.*",
+  ".envrc",
+  "*.envrc",
+  "**/.direnv/*",
   "*.pem",
   "*.key",
   "*.p12",
@@ -124,8 +137,18 @@ export function isCredentialPath(filePath: string): boolean {
   const lower = base.toLowerCase()
   const lowerPath = norm.toLowerCase()
   if (lower === ".env.example" || lower.endsWith(".env.example")) return false
-  // .env, .env.local, .env.production, prod.env, app.env.local — anything with an env-file name.
-  if (lower === ".env" || lower.startsWith(".env.") || lower.includes(".env.") || lower.endsWith(".env")) return true
+  // .env, .env.local, .env.production, prod.env, app.env.local, .envrc — anything with an env-file name.
+  if (
+    lower === ".env" ||
+    lower.startsWith(".env.") ||
+    lower.includes(".env.") ||
+    lower.endsWith(".env") ||
+    lower === ".envrc" ||
+    lower.endsWith(".envrc")
+  ) {
+    return true
+  }
+  if (/(^|\/)\.direnv(\/|$)/.test(lowerPath)) return true
   if (/\.(pem|key|p12|pfx|secret)$/.test(lower)) return true
   if (/^id_(rsa|ed25519|ecdsa|dsa)/.test(lower)) return true
   if (
@@ -243,9 +266,9 @@ interface RepoLocation {
 
 /**
  * Locate the worktree containing `directory`. The git dir is found with plain
- * discovery; the worktree root is derived from it (never from `core.worktree`
- * or `rev-parse --show-toplevel`, which a hostile repository config can point
- * somewhere else). Every later command pins `--git-dir` and `--work-tree`.
+ * discovery; the worktree root is the nearest ancestor whose `.git` entry
+ * (directory or `gitdir:` pointer file) resolves to that same git dir. This
+ * rejects crafted git-dir pointers and ignores hostile `core.worktree` config.
  */
 async function resolveRepo(directory: string): Promise<RepoLocation> {
   const probe = await gitBounded(directory, undefined, ["rev-parse", "--absolute-git-dir"], { maxBytes: 4096 })
@@ -255,33 +278,45 @@ async function resolveRepo(directory: string): Promise<RepoLocation> {
   const rawGitDir = probe.stdout.trim()
   if (!rawGitDir) throw new Error(`not a git repository: ${directory}`)
   let gitDir: string
-  let root: string
   try {
     gitDir = realpathSync(rawGitDir)
   } catch {
     gitDir = rawGitDir
   }
-  if (basename(gitDir) === ".git") {
-    root = dirname(gitDir)
-  } else if (basename(dirname(gitDir)) === "worktrees" && basename(dirname(dirname(gitDir))) === ".git") {
-    // Linked worktree: `<common>/.git/worktrees/<name>/gitdir` points at `<worktree>/.git`.
-    const pointer = readFileSync(join(gitDir, "gitdir"), "utf8").trim()
-    root = dirname(pointer)
-  } else {
-    // Submodule or unusual layout: the reviewed directory is the worktree root.
-    root = directory
-  }
-  try {
-    root = realpathSync(root)
-  } catch {
-    // Keep the un-resolved path; git will report the error.
-  }
   let realDirectory = directory
   try {
     realDirectory = realpathSync(directory)
   } catch {
-    // Keep the raw directory.
+    // Keep the raw directory; walking up still works if it exists.
   }
+  let dir = realDirectory
+  let root: string | null = null
+  for (;;) {
+    const candidate = join(dir, ".git")
+    if (existsSync(candidate)) {
+      let target: string | null = null
+      try {
+        const stat = lstatSync(candidate)
+        if (stat.isDirectory()) {
+          target = realpathSync(candidate)
+        } else if (stat.isFile()) {
+          // Linked worktree or submodule: `.git` is a `gitdir: <path>` pointer relative to this directory.
+          const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(candidate, "utf8"))
+          if (match) target = realpathSync(resolve(dir, match[1]!.trim()))
+        }
+      } catch {
+        target = null
+      }
+      if (target === gitDir) {
+        root = dir
+        break
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  if (!root) throw new Error(`cannot verify the git worktree root for ${directory}`)
   const rel = relative(root, realDirectory)
   if (rel.startsWith("..")) throw new Error(`${directory} is not inside the git worktree ${root}`)
   return { root, gitDir }
@@ -504,8 +539,10 @@ export async function walkSymlinks(
     let entries: import("node:fs").Dirent[]
     try {
       entries = await readdir(dir.abs, { withFileTypes: true })
-    } catch {
-      continue
+    } catch (error: any) {
+      if (error?.code === "ENOENT") continue
+      // An unreadable directory could hide symlinks from the deny list: fail closed.
+      return { links, complete: false }
     }
     for (const entry of entries) {
       const rel = dir.rel ? `${dir.rel}/${entry.name}` : entry.name
@@ -545,7 +582,7 @@ export async function collectChangeSet(directory: string): Promise<ChangeSet> {
 
     const head = await gitBounded(root, gitDir, ["rev-parse", "--verify", "--quiet", "HEAD"], { maxBytes: 1024 })
     if (head.code === 0) base = "HEAD"
-    const [rawRes, statusRes, diffRes, untrackedRes, linksRes] = await Promise.all([
+    const [rawRes, statusRes, diffRes, untrackedRes] = await Promise.all([
       git(root, gitDir, ["diff", "--raw", "-z", ...DIFF_DETECT, "--no-ext-diff", "--no-textconv", base, "--"]),
       git(root, gitDir, ["status", "--short", "-z", "--untracked-files=no"]),
       gitBounded(
@@ -555,29 +592,23 @@ export async function collectChangeSet(directory: string): Promise<ChangeSet> {
         { maxBytes: MAX_DIFF_BYTES },
       ),
       git(root, gitDir, ["ls-files", "--others", "--exclude-standard", "-z"], MAX_UNTRACKED_BYTES),
-      git(root, gitDir, ["ls-files", "--stage", "-z"]),
     ])
     if (diffRes.code !== 0 && !diffRes.truncated) {
       throw new Error(diffRes.stderr.trim() || `git diff exited with ${diffRes.code ?? "signal"}`)
     }
     if (rawRes.truncated || statusRes.truncated || diffRes.truncated || untrackedRes.truncated) truncated = true
-    if (linksRes.truncated) {
-      // An incomplete symlink listing would leave read-deny gaps; fail the review instead.
-      throw new Error("git ls-files output was truncated; cannot enumerate tracked symlinks safely")
+    // If git skipped inexact rename/copy detection, a renamed credential could show up as a plain add.
+    for (const res of [rawRes, diffRes]) {
+      if (/rename detection was skipped/i.test(res.stderr)) {
+        throw new Error("git skipped inexact rename detection; refusing to build an unfiltered change set")
+      }
     }
     // Every worktree symlink (tracked, untracked or ignored) gets a read-deny rule.
     const walked = await walkSymlinks(root)
     if (!walked.complete) {
-      throw new Error("worktree has too many entries to enumerate symlinks safely; refusing to review")
+      throw new Error("cannot enumerate worktree symlinks safely (unreadable directory or entry limit); refusing to review")
     }
     for (const link of walked.links) symlinks.add(link)
-
-    // Every tracked symlink (mode 120000) is recorded too (e.g. worktrees replaced by links).
-    for (const token of linksRes.stdout.split("\0")) {
-      const tab = token.indexOf("\t")
-      if (tab < 0) continue
-      if (token.slice(0, 6) === "120000") symlinks.add(token.slice(tab + 1))
-    }
     if (symlinks.size > MAX_SYMLINKS) {
       throw new Error(`worktree has ${symlinks.size} symlinks; refusing to review with incomplete read-deny rules`)
     }
@@ -613,17 +644,9 @@ export async function collectChangeSet(directory: string): Promise<ChangeSet> {
         omitted.add(file)
         continue
       }
+      // The worktree walk already listed every symlink (tracked, untracked and ignored).
       if (symlinks.has(file)) {
         omitted.add(file)
-        continue
-      }
-      try {
-        if (lstatSync(join(root, file)).isSymbolicLink()) {
-          symlinks.add(file)
-          omitted.add(file)
-          continue
-        }
-      } catch {
         continue
       }
       untracked.push(file)
