@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/desktop-panel.png" alt="Swarmi in the OpenCode Desktop side panel: FAILED with four BLOCK verdicts" width="820" />
+  <img src="docs/desktop-panel.png" alt="Swarmi in the OpenCode Desktop side panel: the full gate PASSED with 10/10 approvals" width="820" />
 </p>
 
 ---
@@ -124,17 +124,21 @@ Each reviewer gets the same read-only permissions: no edit, no execute, no subag
 ### What a run returns
 
 ```
-SWARMI REVIEW · mode=core · FAIL
-approve=3/4 block=1 missing=0 · run=r-mya0y8wi-ac2t5s · 9.1s
-FAILED: rv-tests(BLOCK)
+SWARMI REVIEW · mode=only · FAIL
+approve=0/1 block=1 missing=0 · run=r-mya0y8wi-ac2t5s · 9.1s
+FAILED: rv-correctness(BLOCK)
 
-## tests — BLOCK (8.3s)
+## correctness — BLOCK (9.1s)
 VERDICT: BLOCK
 FINDINGS:
-- [MAJOR] math.js:2 — `add` now computes `a - b` …
+- [BLOCKER] math.js:2 — `add` now computes `a - b` instead of `a + b` …
 ```
 
 A run **passes** when no reviewer blocks **and** the approvals reach the threshold: `approve >= max(1, floor(total × minApproveRatio))` with `minApproveRatio` defaulting to `0.8` (8 of 10 for the full fleet, 3 of 4 for core). A reviewer that errors or times out counts as `missing` and is listed in the summary.
+
+<p align="center">
+  <img src="docs/desktop-panel-failed.png" alt="Swarmi side panel after a failed core gate: four BLOCK verdicts" width="820" />
+</p>
 
 ## TUI
 
