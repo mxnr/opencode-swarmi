@@ -999,69 +999,62 @@ export default plugin.defineWindow((ctx: any) => {
         defaultModelOptions.push({ value: defaultModelValue, label: `${defaultModelValue} (current)` })
       }
       if (configError) rows.push(ui.text(`Save failed: ${configError}`, { color: "status-danger", size: 12, wrap: true }))
-      rows.push(ui.text("Run mechanics", { weight: "semibold", color: "text-strong" }))
-      rows.push(
-        ui.text(
-          "How runs are scheduled, timed out and judged. Changes apply to the next review.",
-          { color: "text-weak", size: 12, wrap: true },
-        ),
-      )
-      const ratioValues = [0.5, 0.6, 0.7, 0.8, 0.9, 1]
-      if (!ratioValues.includes(ratio)) {
-        ratioValues.push(ratio)
-        ratioValues.sort((a, b) => a - b)
-      }
-      const ratioOptions = ratioValues.map((value) => ({ value: String(value), label: String(value) }))
-      const parallelValues = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-      if (!parallelValues.includes(parallel)) {
-        parallelValues.push(parallel)
-        parallelValues.sort((a, b) => a - b)
-      }
-      const parallelOptions = parallelValues.map((value) => ({ value: String(value), label: String(value) }))
-      rows.push(
+      const mechanicRows: any[] = []
+      mechanicRows.push(
         ui.settingsRow(
           {
+            id: "swarmi-mechanics-ratio",
             key: "swarmi.mech.ratio",
             title: "Approval threshold",
             description:
               "Minimum share of the run's reviewers that must approve (rounded down, at least 1). Any block fails the run; missing reviewers count against it. 0.8 = 8 of 10 or 3 of 4; 1 = every reviewer.",
           },
-          ui.select({
-            key: "swarmi.mech.ratioSelect",
-            value: String(ratio),
-            options: ratioOptions,
-            w: 140,
+          ui.slider({
+            key: "swarmi.mech.ratioSlider",
+            value: ratio,
+            min: 0,
+            max: 1,
+            step: 0.05,
+            showValue: true,
+            w: 200,
             onChange: view.Handler(async (event: any) => {
-              const n = Number(event?.value)
+              if (event?.committed === false) return
+              const n = Number(event?.numberValue)
               if (!Number.isFinite(n)) return
               await patchConfig({ minApproveRatio: Math.round(Math.max(0, Math.min(1, n)) * 100) / 100 })
             }),
           }),
         ),
       )
-      rows.push(
+      mechanicRows.push(
         ui.settingsRow(
           {
+            id: "swarmi-mechanics-parallel",
             key: "swarmi.mech.parallel",
             title: "Parallel reviewers",
             description: "How many reviewer sessions run at once (1–10).",
           },
-          ui.select({
-            key: "swarmi.mech.parallelSelect",
-            value: String(parallel),
-            options: parallelOptions,
-            w: 140,
+          ui.slider({
+            key: "swarmi.mech.parallelSlider",
+            value: parallel,
+            min: 1,
+            max: 10,
+            step: 1,
+            showValue: true,
+            w: 180,
             onChange: view.Handler(async (event: any) => {
-              const n = Number(event?.value)
+              if (event?.committed === false) return
+              const n = Number(event?.numberValue)
               if (!Number.isFinite(n)) return
               await patchConfig({ parallel: Math.round(Math.max(1, Math.min(10, n))) })
             }),
           }),
         ),
       )
-      rows.push(
+      mechanicRows.push(
         ui.settingsRow(
           {
+            id: "swarmi-mechanics-timeout",
             key: "swarmi.mech.timeout",
             title: "Reviewer timeout",
             description:
@@ -1080,9 +1073,10 @@ export default plugin.defineWindow((ctx: any) => {
           }),
         ),
       )
-      rows.push(
+      mechanicRows.push(
         ui.settingsRow(
           {
+            id: "swarmi-mechanics-default-model",
             key: "swarmi.mech.defaultModel",
             title: "Default model",
             description:
@@ -1106,6 +1100,7 @@ export default plugin.defineWindow((ctx: any) => {
         () =>
           ui.settingsRow(
             {
+              id: "swarmi-mechanics-session-agent",
               key: "swarmi.mech.agentRow",
               title: "Reviewer session agent",
               description:
@@ -1135,7 +1130,16 @@ export default plugin.defineWindow((ctx: any) => {
             ]),
           ) as any,
       ) as any
-      if (agentRow) rows.push(agentRow)
+      if (agentRow) mechanicRows.push(agentRow)
+      rows.push(
+        ui.col({ key: "swarmi.mechanicsSection", w: "full", gap: 12 }, [
+          ui.settingsList({ key: "swarmi.mechanics", title: "Run mechanics" }, mechanicRows),
+          ui.text(
+            "How runs are scheduled, timed out and judged. Changes apply to the next review.",
+            { color: "text-weak", size: 12, wrap: true },
+          ),
+        ]),
+      )
 
       rows.push(ui.text("Reviewer fleet", { weight: "semibold", color: "text-strong" }))
       rows.push(
