@@ -1006,6 +1006,18 @@ export default plugin.defineWindow((ctx: any) => {
           { color: "text-weak", size: 12, wrap: true },
         ),
       )
+      const ratioValues = [0.5, 0.6, 0.7, 0.8, 0.9, 1]
+      if (!ratioValues.includes(ratio)) {
+        ratioValues.push(ratio)
+        ratioValues.sort((a, b) => a - b)
+      }
+      const ratioOptions = ratioValues.map((value) => ({ value: String(value), label: String(value) }))
+      const parallelValues = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+      if (!parallelValues.includes(parallel)) {
+        parallelValues.push(parallel)
+        parallelValues.sort((a, b) => a - b)
+      }
+      const parallelOptions = parallelValues.map((value) => ({ value: String(value), label: String(value) }))
       rows.push(
         ui.settingsRow(
           {
@@ -1014,17 +1026,13 @@ export default plugin.defineWindow((ctx: any) => {
             description:
               "Minimum share of the run's reviewers that must approve (rounded down, at least 1). Any block fails the run; missing reviewers count against it. 0.8 = 8 of 10 or 3 of 4; 1 = every reviewer.",
           },
-          ui.slider({
-            key: "swarmi.mech.ratioSlider",
-            value: ratio,
-            min: 0,
-            max: 1,
-            step: 0.05,
-            showValue: true,
-            w: 200,
+          ui.select({
+            key: "swarmi.mech.ratioSelect",
+            value: String(ratio),
+            options: ratioOptions,
+            w: 140,
             onChange: view.Handler(async (event: any) => {
-              if (event?.committed === false) return
-              const n = Number(event?.numberValue)
+              const n = Number(event?.value)
               if (!Number.isFinite(n)) return
               await patchConfig({ minApproveRatio: Math.round(Math.max(0, Math.min(1, n)) * 100) / 100 })
             }),
@@ -1038,17 +1046,13 @@ export default plugin.defineWindow((ctx: any) => {
             title: "Parallel reviewers",
             description: "How many reviewer sessions run at once (1–10).",
           },
-          ui.slider({
-            key: "swarmi.mech.parallelSlider",
-            value: parallel,
-            min: 1,
-            max: 10,
-            step: 1,
-            showValue: true,
-            w: 180,
+          ui.select({
+            key: "swarmi.mech.parallelSelect",
+            value: String(parallel),
+            options: parallelOptions,
+            w: 140,
             onChange: view.Handler(async (event: any) => {
-              if (event?.committed === false) return
-              const n = Number(event?.numberValue)
+              const n = Number(event?.value)
               if (!Number.isFinite(n)) return
               await patchConfig({ parallel: Math.round(Math.max(1, Math.min(10, n))) })
             }),
