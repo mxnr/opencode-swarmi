@@ -3,6 +3,7 @@ import { applyConfigPatch, loadConfig, loadOverlay, saveOverlay } from "./config
 import { buildPresetOverlay, listPresets } from "./presets.ts"
 import { SwarmiEngine } from "./engine.ts"
 import { SwarmiRpc } from "./rpc.ts"
+import { withIgnoredAgents, type RunState } from "./state.ts"
 import { buildOrchestratorPrompt } from "./workflow.ts"
 
 const REVIEW_TOOL_INPUT = {
@@ -69,20 +70,48 @@ export default Plugin.define({
       })
     }
 
+    // Bumped on every config save so UIs reload state when the reviewer fleet
+    // (names, enabled flags) changes, even if no new review ran.
+    let configEpoch = 0
+
+    async function fullFleet(state: RunState): Promise<RunState> {
+      const cfg = await loadConfig(ctx)
+      return withIgnoredAgents(state, cfg.reviewers)
+    }
+
     rpcRegistration = (await ctx.rpc.register(SwarmiRpc, {
-      getState: async (input) => ({ state: JSON.stringify(engine.getState(input?.sessionID)) }),
+      getState: async (input) => {
+        const state = engine.getState(input?.sessionID)
+        return { state: JSON.stringify(state ? await fullFleet(state) : null) }
+      },
       getStates: async (input) => {
-        const version = engine.getStatesVersion()
+        const version = `${engine.getStatesVersion()}:${configEpoch}`
         if (typeof input?.version === "string" && input.version === version) return { states: "", version }
-        return { states: JSON.stringify(engine.getStates()), version }
+        const states = engine.getStates()
+        const keys = Object.keys(states)
+        if (keys.length === 0) return { states: JSON.stringify(states), version }
+        const cfg = await loadConfig(ctx)
+        const merged: Record<string, RunState> = {}
+        for (const [key, state] of Object.entries(states)) {
+          merged[key] = withIgnoredAgents(state, cfg.reviewers)
+        }
+        return { states: JSON.stringify(merged), version }
       },
       getReviewer: async (input) => ({
         reviewer: JSON.stringify(await engine.getReviewer(input?.runId, input?.reviewerId)),
       }),
       getConfig: async () => ({ config: JSON.stringify(await loadConfig(ctx)) }),
       listPresets: async () => ({ presets: JSON.stringify(listPresets()) }),
-      applyPreset: async (input) => applyPresetById(input.id),
-      setConfig: async (input) => updateConfig(input.config),
+      applyPreset: async (input) => {
+        const out = await applyPresetById(input.id)
+        configEpoch += 1
+        return out
+      },
+      setConfig: async (input) => {
+        const out = await updateConfig(input.config)
+        configEpoch += 1
+        return out
+      },
       review: async (input) => {
         const outcome = await engine.review({
           mode: input.mode as any,

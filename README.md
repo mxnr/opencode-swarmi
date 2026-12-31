@@ -82,7 +82,9 @@ Any non-built-in key in `reviewers` is a custom reviewer: `lens` is required; `n
 
 ## TUI & Desktop
 
-**TUI** — the footer strip (`swarm 🤖✔🤖✖🤖⠋…`: ✔ approve, ✖ block, ⚠ missing, ⠋ working, ○ queued) and sidebar section `SWARMI · mode · status` follow the session you are viewing; switching sessions switches the shown fleet. Commands: `/swarmi-inspect [reviewer]`, `/swarmi-config`, `/swarmi-agent`, `/swarmi-preset`, `/swarmi-strip on|off`. Click a robot in the strip or sidebar to open its detail dialog.
+**TUI** — the footer strip (`swarm 🤖✔🤖✖🤖⠋…`: ✔ approve, ✖ block, ⚠ missing, ⠋ working, ○ queued, – ignore) and sidebar section `SWARMI · mode · status` follow the session you are viewing; switching sessions switches the shown fleet. Commands: `/swarmi-inspect [reviewer]`, `/swarmi-config`, `/swarmi-agent`, `/swarmi-preset`, `/swarmi-strip on|off`. Click a robot in the strip or sidebar to open its detail dialog.
+
+Both TUI and Desktop always show the whole enabled fleet for the latest run: reviewers that did not take part in it (for example after a `core` gate, or an `only` run) stay visible with `–` ignore and are left out of the `approve/total` counts. Disabled reviewers are not shown.
 
 <p align="center">
   <img src="docs/tui-session.png" alt="OpenCode TUI session with the Swarmi sidebar section and footer robot strip" width="760" />

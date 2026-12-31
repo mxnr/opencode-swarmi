@@ -5,7 +5,7 @@ import { isValidCustomId, resolveReviewerKey } from "./config.ts"
 import { formatCost, formatCount, formatDuration, type ReviewerDetail, type ReviewerLogEntry } from "./detail.ts"
 import { SwarmiRpc } from "./rpc.ts"
 
-type FleetStatus = "queued" | "working" | "approve" | "block" | "error"
+type FleetStatus = "queued" | "working" | "approve" | "block" | "error" | "ignore"
 
 interface FleetAgent {
   id: string
@@ -58,6 +58,8 @@ function glyphOf(status: FleetStatus, frame: number) {
       return "✖"
     case "error":
       return "⚠"
+    case "ignore":
+      return "–"
     case "queued":
     default:
       return "○"
@@ -131,6 +133,7 @@ function FleetSidebar(props: {
   const ctx = usePlugin()
   const agents = createMemo(() => props.state?.agents ?? [])
   const working = createMemo(() => agents().some((a) => a.status === "working"))
+  const ignored = createMemo(() => agents().filter((a) => a.status === "ignore").length)
   const frame = useSpinner(working)
 
   return (
@@ -151,6 +154,7 @@ function FleetSidebar(props: {
             {props.state?.approve ?? 0}/{props.state?.total ?? 0} approve
             {props.state?.block ? ` · ${props.state.block} block` : ""}
             {props.state?.missing ? ` · ${props.state.missing} missing` : ""}
+            {ignored() ? ` · ${ignored()} ignored` : ""}
           </span>
         </text>
         <For each={agents()}>
@@ -166,7 +170,10 @@ function FleetSidebar(props: {
                 >
                   {glyphOf(agent.status, frame())}
                 </span>
-                <span style={{ fg: ctx.theme.text.base }}> {agent.name ?? agent.id}</span>
+                <span style={{ fg: agent.status === "ignore" ? ctx.theme.text.faint : ctx.theme.text.base }}>
+                  {" "}
+                  {agent.name ?? agent.id}
+                </span>
                 <Show when={agent.ms !== undefined}>
                   <span style={{ fg: ctx.theme.text.faint }}> {(agent.ms! / 1000).toFixed(0)}s</span>
                 </Show>
@@ -191,6 +198,8 @@ function detailStatus(theme: any, status: string) {
       return { label: "MISSING", color: theme.text.feedback.warning.base }
     case "queued":
       return { label: "QUEUED", color: theme.text.faint }
+    case "ignore":
+      return { label: "IGNORED", color: theme.text.faint }
     default:
       return { label: String(status || "unknown").toUpperCase(), color: theme.text.muted }
   }
@@ -519,6 +528,13 @@ export default Plugin.define({
         context.ui.toast.show({ message: `Swarmi: unknown reviewer "${reviewerId}"`, variant: "error" })
         return
       }
+      if (agent.status === "ignore") {
+        context.ui.toast.show({
+          message: `Swarmi: ${agent.name ?? agent.id} did not run in this review`,
+          variant: "info",
+        })
+        return
+      }
       context.ui.dialog.show(() => (
         <ReviewerDetailDialog
           context={context}
@@ -567,6 +583,7 @@ export default Plugin.define({
         const res: any = await callWithTimeout(() => rpc.setConfig({ config: JSON.stringify(patch) }))
         if (!res) throw new Error("request timed out")
         context.ui.toast.show({ message: "Swarmi: configuration saved", variant: "success" })
+        void refresh()
         return true
       } catch (error) {
         context.ui.toast.show({
@@ -933,7 +950,10 @@ export default Plugin.define({
               options: current.agents.map((agent) => ({
                 title: agent.name ?? agent.id,
                 value: agent.id,
-                description: `${agent.status}${agent.ms !== undefined ? ` · ${(agent.ms / 1000).toFixed(0)}s` : ""}`,
+                description:
+                  agent.status === "ignore"
+                    ? "not run in this review"
+                    : `${agent.status}${agent.ms !== undefined ? ` · ${(agent.ms / 1000).toFixed(0)}s` : ""}`,
               })),
             })
             if (pick) openReviewerDetail(pick)

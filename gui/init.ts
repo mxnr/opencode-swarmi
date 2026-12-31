@@ -81,6 +81,7 @@ const GLYPH: Record<string, string> = {
   block: "✖",
   error: "⚠",
   queued: "○",
+  ignore: "–",
 }
 
 const COLOR: Record<string, string> = {
@@ -89,6 +90,7 @@ const COLOR: Record<string, string> = {
   error: "status-warning",
   working: "status-info",
   queued: "text-faint",
+  ignore: "text-faint",
 }
 
 const BADGE: Record<string, string> = {
@@ -799,6 +801,8 @@ export default plugin.defineWindow((ctx: any) => {
         ])
       }
 
+      const agents = st.agents ?? []
+      const ignored = agents.filter((agent) => agent.status === "ignore").length
       const nodes: any[] = []
       const statusLabel = st.status === "running" ? "RUNNING" : st.status === "passed" ? "PASSED" : "FAILED"
       nodes.push(
@@ -814,6 +818,7 @@ export default plugin.defineWindow((ctx: any) => {
           ui.text(`· ${st.approve}/${st.total} approve`, { size: 12, color: "text-weak" }),
           ...(st.block > 0 ? [ui.text(`· ${st.block} block`, { size: 12, color: "status-danger" })] : []),
           ...(st.missing > 0 ? [ui.text(`· ${st.missing} missing`, { size: 12, color: "status-warning" })] : []),
+          ...(ignored > 0 ? [ui.text(`· ${ignored} ignored`, { size: 12, color: "text-faint" })] : []),
         ]),
       )
       if (st.failed && st.failed.length > 0) {
@@ -827,10 +832,12 @@ export default plugin.defineWindow((ctx: any) => {
         )
       }
       const clickable = dialogsReady && !!Dialog && typeof Dialog.Open === "function"
-      for (const agent of st.agents ?? []) {
+      for (const agent of agents) {
         const working = agent.status === "working"
+        const ignoredAgent = agent.status === "ignore"
         const glyph = working ? SPIN[tick % SPIN.length] : GLYPH[agent.status] ?? "○"
         const strong = agent.status === "approve" || agent.status === "block"
+        const canOpen = clickable && !ignoredAgent
         nodes.push(
           ui.frame(
             {
@@ -843,7 +850,7 @@ export default plugin.defineWindow((ctx: any) => {
               align: "center",
               fill: "surface-1",
               radius: 8,
-              ...(clickable
+              ...(canOpen
                 ? {
                     role: "button",
                     label: `Open details for ${agent.name ?? agent.id}`,
@@ -862,16 +869,20 @@ export default plugin.defineWindow((ctx: any) => {
                 weight: strong ? "bold" : "regular",
                 color: (COLOR[agent.status] ?? "text-weak") as any,
               }),
-              ui.text(agent.name ?? agent.id, { size: 13, color: "text-base", grow: 1 }),
+              ui.text(agent.name ?? agent.id, {
+                size: 13,
+                color: ignoredAgent ? "text-faint" : "text-base",
+                grow: 1,
+              }),
               ...(agent.ms !== undefined
                 ? [ui.text(`${(agent.ms / 1000).toFixed(0)}s`, { size: 11, color: "text-faint", mono: true })]
                 : []),
-              ...(clickable ? [ui.text("›", { size: 12, color: "text-faint" })] : []),
+              ...(canOpen ? [ui.text("›", { size: 12, color: "text-faint" })] : []),
             ],
           ) as any,
         )
       }
-      if (clickable && (st.agents ?? []).length > 0) {
+      if (clickable && agents.some((agent) => agent.status !== "ignore")) {
         nodes.push(ui.text("Click a robot to inspect its tokens, live activity and log.", { size: 11, color: "text-faint" }))
       }
       return ui.col({ gap: 8, pad: 12, w: "full" }, nodes)
