@@ -82,7 +82,7 @@ Any non-built-in key in `reviewers` is a custom reviewer: `lens` is required; `n
 
 ## TUI & Desktop
 
-**TUI** — the footer strip (`swarm 🤖✔🤖✖🤖⠋…`: ✔ approve, ✖ block, ⚠ missing, ⠋ working, ○ queued, – ignore) and sidebar section `SWARMI · mode · status` follow the session you are viewing; switching sessions switches the shown fleet. Commands: `/swarmi-inspect [reviewer]`, `/swarmi-config`, `/swarmi-agent`, `/swarmi-preset`, `/swarmi-strip on|off`. Click a robot in the strip or sidebar to open its detail dialog.
+**TUI** — the footer strip (`swarm 🤖✔🤖✖🤖⠋…`: ✔ approve, ✖ block, ⚠ missing, ⠋ working, ○ queued, – ignore) and sidebar section `SWARMI · mode · status` follow the session you are viewing; switching sessions switches the shown fleet. Commands: `/swarmi-inspect [reviewer]`, `/swarmi-config`, `/swarmi-agent`, `/swarmi-preset`, `/swarmi-strip on|off`. Click a robot in the strip or sidebar to open its detail dialog. `/swarmi-config` edits reviewer models and run mechanics; args also work: `/swarmi-config ratio 0.9`, `parallel 6`, `timeout 600000` (ms), `default-model <provider/model|inherit>`, `agent <name>`.
 
 Both TUI and Desktop always show the whole enabled fleet for the latest run: reviewers that did not take part in it (for example after a `core` gate, or an `only` run) stay visible with `–` ignore and are left out of the `approve/total` counts. Disabled reviewers are not shown.
 
@@ -90,7 +90,7 @@ Both TUI and Desktop always show the whole enabled fleet for the latest run: rev
   <img src="docs/tui-session.png" alt="OpenCode TUI session with the Swarmi sidebar section and footer robot strip" width="760" />
 </p>
 
-**Desktop** — a **Swarmi** tab in the side panel (live status, verdicts, timings; click a reviewer row for tokens, live activity, report and log) and **Settings → Swarmi**: presets, per-reviewer model, on/off, core, and the reviewer editor (display name, title, instructions; add, remove, reset — with confirmation).
+**Desktop** — a **Swarmi** tab in the side panel (live status, verdicts, timings; click a reviewer row for tokens, live activity, report and log) and **Settings → Swarmi**: presets, run mechanics (approval threshold, parallel reviewers, reviewer timeout, default model, reviewer agent), per-reviewer model, on/off, core, and the reviewer editor (display name, title, instructions; add, remove, reset — with confirmation).
 
 <p align="center">
   <img src="docs/desktop-settings.png" alt="Swarmi settings page in OpenCode Desktop" width="760" />
@@ -100,7 +100,7 @@ Both TUI and Desktop always show the whole enabled fleet for the latest run: rev
 
 ## Configuration
 
-Plugin `options` (in `opencode.json`) configure mechanics only; instructions and custom reviewers are accepted only from the **saved user-level overlay** (Desktop Settings, TUI, presets, `swarmi.setConfig` — stored in OpenCode plugin storage, not the repo):
+Plugin `options` (in `opencode.json`) set defaults for mechanics; instructions and custom reviewers are accepted only from the **saved user-level overlay** (Desktop **Settings → Swarmi**, TUI `/swarmi-config`, presets, `swarmi.setConfig` — stored in OpenCode plugin storage, not the repo). The overlay can also override the mechanics below; Settings → Swarmi exposes approval threshold (`minApproveRatio`), parallel reviewers, reviewer timeout, default model and reviewer agent.
 
 ```jsonc
 "options": {

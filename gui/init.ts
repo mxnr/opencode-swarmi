@@ -198,6 +198,7 @@ export default plugin.defineWindow((ctx: any) => {
   const editNameEditor = ctx.CreateEditor("")
   const editTitleEditor = ctx.CreateEditor("")
   const editLensEditor = ctx.CreateEditor("")
+  const agentEditor = ctx.CreateEditor("")
 
   const EDITOR_ID_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
   // Built-in reviewer aliases accepted by the server (reserved, never valid custom ids) and
@@ -330,6 +331,7 @@ export default plugin.defineWindow((ctx: any) => {
             const parsed = JSON.parse(out.config)
             configRaw = out.config
             config = parsed
+            syncMechanicEditor()
             syncEditWithConfig()
             changed = true
           }
@@ -368,6 +370,7 @@ export default plugin.defineWindow((ctx: any) => {
           config = parsed
           configError = ""
           presetError = ""
+          syncMechanicEditor()
           syncEditWithConfig()
         } else {
           configError = res?.error || res?.json?.error?.message || res?.json?.error || `setConfig failed (${res?.status ?? "?"})`
@@ -418,6 +421,7 @@ export default plugin.defineWindow((ctx: any) => {
           configError = ""
           presetError = ""
           activePreset = id
+          syncMechanicEditor()
           syncEditWithConfig()
         } else {
           presetError = res?.error || res?.json?.error?.message || res?.json?.error || `applyPreset failed (${res?.status ?? "?"})`
@@ -434,6 +438,12 @@ export default plugin.defineWindow((ctx: any) => {
     editNameEditor.SetText(rc?.name ?? "")
     editTitleEditor.SetText(rc?.title ?? "")
     editLensEditor.SetText(rc?.lens ?? "")
+  }
+
+  /** Keep the run-mechanics agent field in sync with the effective config. */
+  function syncMechanicEditor(): void {
+    const next = String(config?.agent ?? "explore")
+    if (agentEditor.Text() !== next) agentEditor.SetText(next)
   }
 
   /** Keep the open editor in sync with the effective config (external edits, preset switches, poll). */
@@ -546,7 +556,10 @@ export default plugin.defineWindow((ctx: any) => {
         }
       }
       if (pendingDeleteToken === target.token) pendingDeleteToken = null
-      if (ok) syncEditWithConfig()
+      if (ok) {
+        syncMechanicEditor()
+        syncEditWithConfig()
+      }
       configChanged.Fire()
     })
   }
@@ -959,6 +972,164 @@ export default plugin.defineWindow((ctx: any) => {
         rows.push(ui.text("Loading presets…", { color: "text-faint", size: 12 }))
       }
       if (presetError) rows.push(ui.text(`Preset failed: ${presetError}`, { color: "status-danger", size: 12, wrap: true }))
+
+      // Run mechanics: scheduling, timeout, approval threshold, default model and reviewer agent.
+      const ratio = typeof config.minApproveRatio === "number" ? config.minApproveRatio : 0.8
+      const parallel = typeof config.parallel === "number" ? config.parallel : 4
+      const timeoutMs = typeof config.timeoutMs === "number" ? config.timeoutMs : 300_000
+      const timeoutSeconds = Math.max(1, Math.round(timeoutMs / 1000))
+      const timeoutValues = [30, 60, 120, 300, 600, 900, 1800]
+      const timeoutOptions: any[] = timeoutValues.map((seconds) => ({
+        value: String(seconds),
+        label: seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`,
+      }))
+      if (!timeoutValues.includes(timeoutSeconds)) {
+        timeoutOptions.push({ value: String(timeoutSeconds), label: `${timeoutSeconds} s` })
+      }
+      const defaultModel = config.defaultModel
+      const defaultModelValue =
+        defaultModel?.providerID && defaultModel?.id
+          ? `${defaultModel.providerID}/${defaultModel.id}${defaultModel.variant ? `#${defaultModel.variant}` : ""}`
+          : ""
+      const defaultModelOptions: any[] = [
+        { value: "", label: "— calling session's model —" },
+        ...modelOptions.slice(1),
+      ]
+      if (defaultModelValue && !defaultModelOptions.some((option) => option.value === defaultModelValue)) {
+        defaultModelOptions.push({ value: defaultModelValue, label: `${defaultModelValue} (current)` })
+      }
+      if (configError) rows.push(ui.text(`Save failed: ${configError}`, { color: "status-danger", size: 12, wrap: true }))
+      rows.push(ui.text("Run mechanics", { weight: "semibold", color: "text-strong" }))
+      rows.push(
+        ui.text(
+          "How runs are scheduled, timed out, and when a gate passes. Changes apply to the next review.",
+          { color: "text-weak", size: 12, wrap: true },
+        ),
+      )
+      rows.push(
+        ui.settingsRow(
+          {
+            key: "swarmi.mech.ratio",
+            title: "Approval threshold",
+            description:
+              "Share of reviewers that must approve when some are missing (0.8 = 8 of 10; 1 requires every reviewer).",
+          },
+          ui.slider({
+            key: "swarmi.mech.ratioSlider",
+            value: ratio,
+            min: 0,
+            max: 1,
+            step: 0.05,
+            showValue: true,
+            w: 200,
+            onChange: view.Handler(async (event: any) => {
+              if (event?.committed === false) return
+              const n = Number(event?.numberValue)
+              if (!Number.isFinite(n)) return
+              await patchConfig({ minApproveRatio: Math.round(Math.max(0, Math.min(1, n)) * 100) / 100 })
+            }),
+          }),
+        ),
+      )
+      rows.push(
+        ui.settingsRow(
+          {
+            key: "swarmi.mech.parallel",
+            title: "Parallel reviewers",
+            description: "How many reviewer sessions run at once (1–10).",
+          },
+          ui.slider({
+            key: "swarmi.mech.parallelSlider",
+            value: parallel,
+            min: 1,
+            max: 10,
+            step: 1,
+            showValue: true,
+            w: 180,
+            onChange: view.Handler(async (event: any) => {
+              if (event?.committed === false) return
+              const n = Number(event?.numberValue)
+              if (!Number.isFinite(n)) return
+              await patchConfig({ parallel: Math.round(Math.max(1, Math.min(10, n))) })
+            }),
+          }),
+        ),
+      )
+      rows.push(
+        ui.settingsRow(
+          {
+            key: "swarmi.mech.timeout",
+            title: "Reviewer timeout",
+            description: "How long one reviewer may run before it is interrupted and counted missing.",
+          },
+          ui.select({
+            key: "swarmi.mech.timeoutSelect",
+            value: String(timeoutSeconds),
+            options: timeoutOptions,
+            w: 160,
+            onChange: view.Handler(async (event: any) => {
+              const seconds = Number(event?.value)
+              if (!Number.isFinite(seconds) || seconds <= 0) return
+              await patchConfig({ timeoutMs: Math.round(seconds * 1000) })
+            }),
+          }),
+        ),
+      )
+      rows.push(
+        ui.settingsRow(
+          {
+            key: "swarmi.mech.defaultModel",
+            title: "Default model",
+            description: "Fallback when a reviewer has no model and the calling session has none.",
+          },
+          ui.select({
+            key: "swarmi.mech.defaultModelSelect",
+            value: defaultModelValue,
+            options: defaultModelOptions,
+            w: 270,
+            onChange: view.Handler(async (event: any) => {
+              const value = String(event?.value ?? "")
+              await patchConfig({ defaultModel: value === "" ? null : value })
+            }),
+          }),
+        ),
+      )
+      const agentRow = view.Memo(
+        "swarmi.mech.agent",
+        `${agentEditor.Version()}:${configChanged.Version()}`,
+        () =>
+          ui.settingsRow(
+            {
+              key: "swarmi.mech.agentRow",
+              title: "Reviewer agent",
+              description: "Host agent used for reviewer sessions; read-only permissions are always appended.",
+            },
+            ui.row({ gap: 8, align: "center" }, [
+              ui.field({
+                key: "swarmi.mech.agentField",
+                editor: agentEditor,
+                placeholder: "explore",
+                mono: true,
+                w: 180,
+                onSubmit: view.Handler(async (event: any) => {
+                  const value = String(event?.text ?? agentEditor.Text()).trim()
+                  await patchConfig({ agent: value })
+                }),
+              }),
+              ui.button({
+                key: "swarmi.mech.agentSave",
+                text: "Save",
+                size: "small",
+                variant: "outline",
+                onPress: view.Handler(async () => {
+                  await patchConfig({ agent: agentEditor.Text().trim() })
+                }),
+              }),
+            ]),
+          ) as any,
+      ) as any
+      if (agentRow) rows.push(agentRow)
+
       rows.push(ui.text("Reviewer fleet", { weight: "semibold", color: "text-strong" }))
       rows.push(
         ui.text(
@@ -1102,7 +1273,6 @@ export default plugin.defineWindow((ctx: any) => {
         ) as any
         if (editorNode) rows.push(editorNode)
       }
-      if (configError) rows.push(ui.text(`Save failed: ${configError}`, { color: "status-danger", size: 12, wrap: true }))
       for (const [reviewerId, rcRaw] of Object.entries<any>(config.reviewers ?? {})) {
         const reviewer = {
           id: reviewerId,

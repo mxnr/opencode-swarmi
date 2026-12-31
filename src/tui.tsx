@@ -608,9 +608,176 @@ export default Plugin.define({
       }
     }
 
+    type MechanicKey = "minApproveRatio" | "parallel" | "timeoutMs" | "defaultModel" | "agent"
+    const MECHANIC_ALIASES: Record<string, MechanicKey> = {
+      ratio: "minApproveRatio",
+      minapproveratio: "minApproveRatio",
+      parallel: "parallel",
+      timeout: "timeoutMs",
+      timeoutms: "timeoutMs",
+      "default-model": "defaultModel",
+      defaultmodel: "defaultModel",
+      agent: "agent",
+    }
+
+    async function pickMechanicPatch(key: MechanicKey, cfg: any, raw: string): Promise<unknown | null> {
+      if (key === "minApproveRatio") {
+        const current = typeof cfg?.minApproveRatio === "number" ? cfg.minApproveRatio : 0.8
+        let value: number
+        if (raw) {
+          value = Number(raw)
+          if (!Number.isFinite(value) || value < 0 || value > 1) {
+            context.ui.toast.show({ message: "Swarmi: ratio must be a number 0..1", variant: "error" })
+            return null
+          }
+        } else {
+          const values = [0.5, 0.6, 0.7, 0.8, 0.9, 1]
+          if (!values.includes(current)) values.push(current)
+          values.sort((a, b) => a - b)
+          const pick = await context.ui.dialog.select<string>({
+            title: "Swarmi · approval threshold",
+            options: values.map((v) => ({
+              title: String(v),
+              value: String(v),
+              description: `${Math.round(v * 100)}% of reviewers must approve${v === current ? " · current" : ""}`,
+            })),
+          })
+          if (!pick) return null
+          value = Number(pick)
+        }
+        return { minApproveRatio: value }
+      }
+      if (key === "parallel") {
+        let value: number
+        if (raw) {
+          value = Number(raw)
+          if (!Number.isInteger(value) || value < 1 || value > 10) {
+            context.ui.toast.show({ message: "Swarmi: parallel must be a whole number 1..10", variant: "error" })
+            return null
+          }
+        } else {
+          const current = typeof cfg?.parallel === "number" ? cfg.parallel : 4
+          const pick = await context.ui.dialog.select<string>({
+            title: "Swarmi · parallel reviewers",
+            options: Array.from({ length: 10 }, (_, i) => i + 1).map((n) => ({
+              title: String(n),
+              value: String(n),
+              description: n === current ? "current" : `${n} reviewer session${n === 1 ? "" : "s"} at once`,
+            })),
+          })
+          if (!pick) return null
+          value = Number(pick)
+        }
+        return { parallel: value }
+      }
+      if (key === "timeoutMs") {
+        let value: number
+        if (raw) {
+          value = Number(raw)
+          if (!Number.isFinite(value) || value < 1_000 || value > 1_800_000) {
+            context.ui.toast.show({ message: "Swarmi: timeout must be milliseconds 1000..1800000", variant: "error" })
+            return null
+          }
+        } else {
+          const current = typeof cfg?.timeoutMs === "number" ? cfg.timeoutMs : 300_000
+          const currentSeconds = Math.max(1, Math.round(current / 1000))
+          const secondsList = [30, 60, 120, 300, 600, 900, 1800]
+          if (!secondsList.includes(currentSeconds)) secondsList.push(currentSeconds)
+          secondsList.sort((a, b) => a - b)
+          const pick = await context.ui.dialog.select<string>({
+            title: "Swarmi · reviewer timeout",
+            options: secondsList.map((seconds) => ({
+              title: seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`,
+              value: String(seconds),
+              description: `${seconds} seconds per reviewer${seconds * 1000 === current ? " · current" : ""}`,
+            })),
+          })
+          if (!pick) return null
+          value = Number(pick) * 1000
+        }
+        return { timeoutMs: Math.round(value) }
+      }
+      if (key === "defaultModel") {
+        const current = cfg?.defaultModel
+        const currentValue =
+          current?.providerID && current?.id
+            ? `${current.providerID}/${current.id}${current.variant ? `#${current.variant}` : ""}`
+            : ""
+        let value: string
+        if (raw) {
+          value = raw
+        } else {
+          const models = (context.data.location.model.list(context.location) ?? []) as any[]
+          const options: any[] = [
+            {
+              title: "calling session's model",
+              value: "__none__",
+              description: currentValue ? "no default model" : "current",
+            },
+          ]
+          const seen = new Set<string>()
+          for (const m of models) {
+            if (m?.enabled === false) continue
+            const providerID = String(m.providerId ?? m.providerID ?? "")
+            const modelID = String(m.modelId ?? m.modelID ?? m.id ?? "")
+            if (!providerID || !modelID) continue
+            const v = `${providerID}/${modelID}`
+            if (seen.has(v)) continue
+            seen.add(v)
+            options.push({ title: v, value: v, description: m.name })
+          }
+          if (currentValue && !seen.has(currentValue)) {
+            options.push({ title: currentValue, value: currentValue, description: "current" })
+          }
+          const pick = await context.ui.dialog.select<string>({
+            title: "Swarmi · default model",
+            options,
+            placeholder: "search models…",
+          })
+          if (!pick) return null
+          value = pick
+        }
+        if (["inherit", "none", "default", "reset"].includes(value.toLowerCase())) value = "__none__"
+        return { defaultModel: value === "__none__" ? null : value }
+      }
+      let value = raw
+      if (!value) {
+        const prompted = await context.ui.dialog.prompt({
+          title: "Swarmi · reviewer agent",
+          description: "Host agent used for reviewer sessions (usually explore)",
+          placeholder: "explore",
+          value: String(cfg?.agent ?? "explore"),
+        })
+        if (prompted === undefined) return null
+        value = prompted
+      }
+      value = value.trim()
+      if (!value) {
+        context.ui.toast.show({ message: "Swarmi: agent must be non-empty", variant: "error" })
+        return null
+      }
+      return { agent: value }
+    }
+
     async function configureFromArgs(args: string) {
       // `<reviewer> <value>`: the value is the last token, the reviewer name may contain spaces.
       const tokens = args.trim().split(/\s+/).filter(Boolean)
+      if (tokens.length === 0) {
+        context.ui.toast.show({
+          message:
+            "Swarmi: /swarmi-config <reviewer> <provider/model | on | off | inherit> · or ratio|parallel|timeout|default-model|agent <value>",
+          variant: "info",
+        })
+        return
+      }
+      const cfg = await loadConfigForCommand()
+      if (!cfg) return
+      const mechanic = MECHANIC_ALIASES[tokens[0]!.toLowerCase()]
+      if (mechanic) {
+        const patch = await pickMechanicPatch(mechanic, cfg, tokens.slice(1).join(" ").trim())
+        if (patch) await applyConfigPatch(patch)
+        return
+      }
       const rawValue = tokens.length > 1 ? tokens[tokens.length - 1] : undefined
       const rawName = (rawValue ? tokens.slice(0, -1) : tokens).join(" ")
       if (!rawName) {
@@ -620,8 +787,6 @@ export default Plugin.define({
         })
         return
       }
-      const cfg = await loadConfigForCommand()
-      if (!cfg) return
       const id = resolveReviewerKey(cfg, rawName)
       if (!id) {
         context.ui.toast.show({ message: `Swarmi: unknown reviewer "${rawName}"`, variant: "error" })
@@ -645,18 +810,51 @@ export default Plugin.define({
     async function configureWithDialog() {
       const cfg = await loadConfigForCommand()
       if (!cfg) return
+      const defaultModel = cfg?.defaultModel
+      const defaultModelLabel =
+        defaultModel?.providerID && defaultModel?.id
+          ? `${defaultModel.providerID}/${defaultModel.id}${defaultModel.variant ? `#${defaultModel.variant}` : ""}`
+          : "calling session's model"
       const pick = await context.ui.dialog.select<string>({
-        title: "Swarmi · reviewer",
-        options: Object.entries<any>(cfg?.reviewers ?? {}).map(([id, rc]) => {
-          const model = rc?.model
-            ? `${rc.model.providerID}/${rc.model.id}${rc.model.variant ? `#${rc.model.variant}` : ""}`
-            : "—"
-          const flag = rc?.enabled === false ? "disabled" : "enabled"
-          const title = `${rc?.name ?? id.replace(/^rv-/, "")}${rc?.custom ? " (custom)" : ""}`
-          return { title, value: id, description: `${rc?.title ?? id} · ${flag} · ${model}` }
-        }),
+        title: "Swarmi · settings",
+        options: [
+          {
+            title: "Approval threshold",
+            value: "__mech:minApproveRatio",
+            description: `${cfg?.minApproveRatio ?? 0.8} · share that must approve when some are missing`,
+          },
+          {
+            title: "Parallel reviewers",
+            value: "__mech:parallel",
+            description: `${cfg?.parallel ?? 4} · reviewer sessions at once`,
+          },
+          {
+            title: "Reviewer timeout",
+            value: "__mech:timeoutMs",
+            description: `${Math.round((cfg?.timeoutMs ?? 300000) / 1000)} s per reviewer`,
+          },
+          { title: "Default model", value: "__mech:defaultModel", description: defaultModelLabel },
+          {
+            title: "Reviewer agent",
+            value: "__mech:agent",
+            description: `${cfg?.agent ?? "explore"} · host agent for reviewer sessions`,
+          },
+          ...Object.entries<any>(cfg?.reviewers ?? {}).map(([id, rc]) => {
+            const model = rc?.model
+              ? `${rc.model.providerID}/${rc.model.id}${rc.model.variant ? `#${rc.model.variant}` : ""}`
+              : "—"
+            const flag = rc?.enabled === false ? "disabled" : "enabled"
+            const title = `${rc?.name ?? id.replace(/^rv-/, "")}${rc?.custom ? " (custom)" : ""}`
+            return { title, value: id, description: `${rc?.title ?? id} · ${flag} · ${model}` }
+          }),
+        ],
       })
       if (!pick) return
+      if (pick.startsWith("__mech:")) {
+        const patch = await pickMechanicPatch(pick.slice("__mech:".length) as MechanicKey, cfg, "")
+        if (patch) await applyConfigPatch(patch)
+        return
+      }
       const models = (context.data.location.model.list(context.location) ?? []) as any[]
       const options: any[] = []
       const seen = new Set<string>()
@@ -961,7 +1159,7 @@ export default Plugin.define({
         },
         {
           id: "swarmi.config",
-          title: "Swarmi: configure reviewer models",
+          title: "Swarmi: configure reviewers and run mechanics",
           group: "Swarmi",
           palette: true,
           slash: { name: "swarmi-config", arguments: true },

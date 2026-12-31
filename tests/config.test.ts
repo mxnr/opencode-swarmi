@@ -189,6 +189,26 @@ test("applyConfigPatch persists only touched keys and composes patches", async (
   assert.deepEqual(cfg.defaultModel, { providerID: "a", id: "b" })
 })
 
+test("run mechanics round-trip through the saved overlay", async () => {
+  const ctx = makeCtx({ parallel: 2 })
+  await applyConfigPatch(
+    ctx,
+    JSON.stringify({
+      minApproveRatio: 0.9,
+      parallel: 6,
+      timeoutMs: 600_000,
+      defaultModel: "p/m",
+      agent: "explorer",
+    }),
+  )
+  const cfg = await loadConfig(ctx)
+  assert.equal(cfg.minApproveRatio, 0.9)
+  assert.equal(cfg.parallel, 6)
+  assert.equal(cfg.timeoutMs, 600_000)
+  assert.deepEqual(cfg.defaultModel, { providerID: "p", id: "m" })
+  assert.equal(cfg.agent, "explorer")
+})
+
 test("applyConfigPatch rejects invalid patches without changing the overlay", async () => {
   const ctx = makeCtx()
   await applyConfigPatch(ctx, JSON.stringify({ parallel: 3 }))
