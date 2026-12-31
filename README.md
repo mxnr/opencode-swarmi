@@ -117,7 +117,7 @@ Plugin `options` (in `opencode.json`) set defaults for mechanics; instructions a
 | Key | Default | Notes |
 | --- | --- | --- |
 | `defaultModel` | `null` | Fallback model; then the calling session's model |
-| `agent` | `explore` | Overlay only; read-only permissions always applied |
+| `agent` | `explore` | OpenCode agent hosting reviewer sessions; `explore` is the built-in read-only code explorer. Reviewer roles come from Swarmi prompts; read-only, repo-confined permissions are always applied. Overlay only |
 | `parallel` / `timeoutMs` | `4` / `300000` | Batch size 1–10; per-reviewer timeout 1 000–1 800 000 ms |
 | `minApproveRatio` | `0.8` | 0–1 |
 | `core` | correctness, security, tests, errors | Ids or names; non-empty |

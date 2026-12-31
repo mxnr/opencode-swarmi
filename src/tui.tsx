@@ -743,8 +743,9 @@ export default Plugin.define({
       let value = raw
       if (!value) {
         const prompted = await context.ui.dialog.prompt({
-          title: "Swarmi · reviewer agent",
-          description: "Host agent used for reviewer sessions (usually explore)",
+          title: "Swarmi · reviewer session agent",
+          description:
+            "OpenCode agent hosting reviewer sessions; explore is the built-in read-only code explorer. Reviewer roles come from Swarmi prompts; read-only permissions are always applied.",
           placeholder: "explore",
           value: String(cfg?.agent ?? "explore"),
         })
@@ -835,9 +836,9 @@ export default Plugin.define({
           },
           { title: "Default model", value: "__mech:defaultModel", description: defaultModelLabel },
           {
-            title: "Reviewer agent",
+            title: "Reviewer session agent",
             value: "__mech:agent",
-            description: `${cfg?.agent ?? "explore"} · host agent for reviewer sessions`,
+            description: `${cfg?.agent ?? "explore"} · OpenCode agent hosting reviewer sessions (explore = read-only code explorer; roles come from Swarmi prompts)`,
           },
           ...Object.entries<any>(cfg?.reviewers ?? {}).map(([id, rc]) => {
             const model = rc?.model

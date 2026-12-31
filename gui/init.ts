@@ -1101,8 +1101,9 @@ export default plugin.defineWindow((ctx: any) => {
           ui.settingsRow(
             {
               key: "swarmi.mech.agentRow",
-              title: "Reviewer agent",
-              description: "Host agent used for reviewer sessions; read-only permissions are always appended.",
+              title: "Reviewer session agent",
+              description:
+                "OpenCode agent that hosts every reviewer session. Default explore is the built-in read-only code explorer. Reviewers keep their own role from the Swarmi prompt (security, tests, …) — this only picks the agent shell. Read-only, repo-confined permissions are always applied.",
             },
             ui.row({ gap: 8, align: "center" }, [
               ui.field({
