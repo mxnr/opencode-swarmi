@@ -639,7 +639,7 @@ export default Plugin.define({
             options: values.map((v) => ({
               title: String(v),
               value: String(v),
-              description: `${Math.round(v * 100)}% of reviewers must approve${v === current ? " · current" : ""}`,
+              description: `${Math.round(v * 100)}% required (floor of reviewers, min 1; any block fails)${v === current ? " · current" : ""}`,
             })),
           })
           if (!pick) return null
@@ -745,7 +745,7 @@ export default Plugin.define({
         const prompted = await context.ui.dialog.prompt({
           title: "Swarmi · reviewer session agent",
           description:
-            "OpenCode agent hosting reviewer sessions; explore is the built-in read-only code explorer. Reviewer roles come from Swarmi prompts; read-only permissions are always applied.",
+            'OpenCode agent hosting reviewer sessions; "explore" is the built-in read-only code explorer. Reviewer roles come from Swarmi prompts; must be an installed agent name; read-only permissions are always applied.',
           placeholder: "explore",
           value: String(cfg?.agent ?? "explore"),
         })
@@ -766,7 +766,7 @@ export default Plugin.define({
       if (tokens.length === 0) {
         context.ui.toast.show({
           message:
-            "Swarmi: /swarmi-config <reviewer> <provider/model | on | off | inherit> · or ratio|parallel|timeout|default-model|agent <value>",
+            "Swarmi: /swarmi-config <reviewer> <provider/model | on | off | inherit> · mechanics: ratio <0..1> | parallel <1..10> | timeout <ms> | default-model <provider/model|inherit> | agent <name>",
           variant: "info",
         })
         return
@@ -794,7 +794,7 @@ export default Plugin.define({
         return
       }
       if (!rawValue) {
-        context.ui.toast.show({ message: "Swarmi: give a model (provider/model) or on/off", variant: "info" })
+        context.ui.toast.show({ message: "Swarmi: give a model (provider/model), inherit, or on/off", variant: "info" })
         return
       }
       if (rawValue === "on" || rawValue === "off") {
@@ -822,7 +822,7 @@ export default Plugin.define({
           {
             title: "Approval threshold",
             value: "__mech:minApproveRatio",
-            description: `${cfg?.minApproveRatio ?? 0.8} · share that must approve when some are missing`,
+            description: `${cfg?.minApproveRatio ?? 0.8} · minimum share that must approve (any block fails; missing count against it)`,
           },
           {
             title: "Parallel reviewers",
@@ -869,7 +869,7 @@ export default Plugin.define({
         seen.add(value)
         options.push({ title: value, value, description: m.name })
       }
-      options.push({ title: "inherit / default model", value: "__inherit__", description: "use defaultModel or the session's model" })
+      options.push({ title: "default / session model", value: "__inherit__", description: "use Default model, then the calling session's model" })
       options.push({ title: "disable reviewer", value: "__off__" })
       options.push({ title: "enable reviewer", value: "__on__" })
       const configured = cfg?.reviewers?.[pick]?.model

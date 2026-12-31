@@ -21,7 +21,7 @@ Swarmi puts a small swarm of independent reviewers between your agent and `git c
 - **`swarmi_review` tool** — any agent can call it on the current uncommitted diff (staged + unstaged vs `HEAD`, plus untracked files): `core`, `full`, or `only` (specific/failed reviewers).
 - **10 built-in reviewers + your own, 4 presets** — every reviewer is configurable (instructions, name, title, model, on/off); add custom reviewers with their own instructions. Presets: `full`, `lean`, `security` (+ custom `secrets`), `frontend` (+ custom `a11y`).
 - **Fresh, read-only sessions** — each reviewer runs in its own context with the `explore` agent: no shell, edits, subagents or web. The engine collects the diff itself and embeds it in the prompt; verdicts are parsed fail-closed.
-- **Live robots everywhere** — TUI footer strip + sidebar section; Desktop **Swarmi** side panel tab and **Settings → Swarmi** (presets, models, toggles, add/edit/remove reviewers). Click any robot (or `/swarmi-inspect`) to see its tokens, cost, live activity, verdict report and activity log.
+- **Live robots everywhere** — TUI footer strip + sidebar section; Desktop **Swarmi** side panel tab and **Settings → Swarmi** (presets, run mechanics, models, toggles, add/edit/remove reviewers). Click any robot (or `/swarmi-inspect`) to see its tokens, cost, live activity, verdict report and activity log.
 
 ## Install
 
@@ -90,7 +90,7 @@ Both TUI and Desktop always show the whole enabled fleet for the latest run: rev
   <img src="docs/tui-session.png" alt="OpenCode TUI session with the Swarmi sidebar section and footer robot strip" width="760" />
 </p>
 
-**Desktop** — a **Swarmi** tab in the side panel (live status, verdicts, timings; click a reviewer row for tokens, live activity, report and log) and **Settings → Swarmi**: presets, run mechanics (approval threshold, parallel reviewers, reviewer timeout, default model, reviewer agent), per-reviewer model, on/off, core, and the reviewer editor (display name, title, instructions; add, remove, reset — with confirmation).
+**Desktop** — a **Swarmi** tab in the side panel (live status, verdicts, timings; click a reviewer row for tokens, live activity, report and log) and **Settings → Swarmi**: presets, run mechanics (approval threshold, parallel reviewers, reviewer timeout, default model, reviewer session agent), per-reviewer model, on/off, core, and the reviewer editor (display name, title, instructions; add, remove, reset — with confirmation).
 
 <p align="center">
   <img src="docs/desktop-settings.png" alt="Swarmi settings page in OpenCode Desktop" width="760" />
@@ -100,7 +100,7 @@ Both TUI and Desktop always show the whole enabled fleet for the latest run: rev
 
 ## Configuration
 
-Plugin `options` (in `opencode.json`) set defaults for mechanics; instructions and custom reviewers are accepted only from the **saved user-level overlay** (Desktop **Settings → Swarmi**, TUI `/swarmi-config`, presets, `swarmi.setConfig` — stored in OpenCode plugin storage, not the repo). The overlay can also override the mechanics below; Settings → Swarmi exposes approval threshold (`minApproveRatio`), parallel reviewers, reviewer timeout, default model and reviewer agent.
+Plugin `options` (in `opencode.json`) set defaults for mechanics; instructions and custom reviewers are accepted only from the **saved user-level overlay** (Desktop **Settings → Swarmi**, TUI `/swarmi-config`, presets, `swarmi.setConfig` — stored in OpenCode plugin storage, not the repo). The overlay can also override the mechanics below; Settings → Swarmi exposes approval threshold (`minApproveRatio`), parallel reviewers, reviewer timeout, default model and reviewer session agent.
 
 ```jsonc
 "options": {
@@ -119,7 +119,7 @@ Plugin `options` (in `opencode.json`) set defaults for mechanics; instructions a
 | `defaultModel` | `null` | Fallback model; then the calling session's model |
 | `agent` | `explore` | OpenCode agent hosting reviewer sessions; `explore` is the built-in read-only code explorer. Reviewer roles come from Swarmi prompts; read-only, repo-confined permissions are always applied. Overlay only |
 | `parallel` / `timeoutMs` | `4` / `300000` | Batch size 1–10; per-reviewer timeout 1 000–1 800 000 ms |
-| `minApproveRatio` | `0.8` | 0–1 |
+| `minApproveRatio` | `0.8` | 0–1; threshold is `max(1, floor(reviewers × ratio))`; any block fails |
 | `core` | correctness, security, tests, errors | Ids or names; non-empty |
 | `reviewers.<id>.enabled` / `.model` | `true` / `null` | Built-ins in options; any reviewer in overlay |
 | `reviewers.<id>.lens` / `.name` / `.title` | built-in | Overlay only; lens ≤ 4000, name ≤ 40, title ≤ 120 chars; no control chars or verdict markers |

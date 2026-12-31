@@ -913,7 +913,7 @@ export default plugin.defineWindow((ctx: any) => {
         return ui.col({ gap: 8, pad: 12 }, loading)
       }
       const entries: any[] = (Models.List() as any[]) ?? []
-      const modelOptions: any[] = [{ value: "", label: "— inherit / default —" }]
+      const modelOptions: any[] = [{ value: "", label: "— default / session model —" }]
       const seen = new Set<string>()
       for (const m of entries) {
         if (m?.enabled === false) continue
@@ -1002,7 +1002,7 @@ export default plugin.defineWindow((ctx: any) => {
       rows.push(ui.text("Run mechanics", { weight: "semibold", color: "text-strong" }))
       rows.push(
         ui.text(
-          "How runs are scheduled, timed out, and when a gate passes. Changes apply to the next review.",
+          "How runs are scheduled, timed out and judged. Changes apply to the next review.",
           { color: "text-weak", size: 12, wrap: true },
         ),
       )
@@ -1012,7 +1012,7 @@ export default plugin.defineWindow((ctx: any) => {
             key: "swarmi.mech.ratio",
             title: "Approval threshold",
             description:
-              "Share of reviewers that must approve when some are missing (0.8 = 8 of 10; 1 requires every reviewer).",
+              "Minimum share of the run's reviewers that must approve (rounded down, at least 1). Any block fails the run; missing reviewers count against it. 0.8 = 8 of 10 or 3 of 4; 1 = every reviewer.",
           },
           ui.slider({
             key: "swarmi.mech.ratioSlider",
@@ -1060,7 +1060,8 @@ export default plugin.defineWindow((ctx: any) => {
           {
             key: "swarmi.mech.timeout",
             title: "Reviewer timeout",
-            description: "How long one reviewer may run before it is interrupted and counted missing.",
+            description:
+              "Per-reviewer session limit; when it expires the reviewer is interrupted and counted missing.",
           },
           ui.select({
             key: "swarmi.mech.timeoutSelect",
@@ -1080,7 +1081,8 @@ export default plugin.defineWindow((ctx: any) => {
           {
             key: "swarmi.mech.defaultModel",
             title: "Default model",
-            description: "Fallback when a reviewer has no model and the calling session has none.",
+            description:
+              "Model used for reviewers that have no model of their own; when unset, the calling session's model is used.",
           },
           ui.select({
             key: "swarmi.mech.defaultModelSelect",
@@ -1103,7 +1105,7 @@ export default plugin.defineWindow((ctx: any) => {
               key: "swarmi.mech.agentRow",
               title: "Reviewer session agent",
               description:
-                "OpenCode agent that hosts every reviewer session. Default explore is the built-in read-only code explorer. Reviewers keep their own role from the Swarmi prompt (security, tests, …) — this only picks the agent shell. Read-only, repo-confined permissions are always applied.",
+                'OpenCode agent that hosts every reviewer session; default "explore" is the built-in read-only code explorer. Reviewers keep their own role from the Swarmi prompt (security, tests, …) — this only picks the agent shell. Must be an installed agent name; read-only, repo-confined permissions are always applied.',
             },
             ui.row({ gap: 8, align: "center" }, [
               ui.field({
@@ -1134,7 +1136,7 @@ export default plugin.defineWindow((ctx: any) => {
       rows.push(ui.text("Reviewer fleet", { weight: "semibold", color: "text-strong" }))
       rows.push(
         ui.text(
-          "Pick the model each reviewer runs on, switch a reviewer off if you do not want it in the full gate, and mark which reviewers belong to the core gate. Use Edit to change a reviewer's name, title and instructions, or Add reviewer to create a custom agent.",
+          'Pick the model each reviewer runs on ("default / session model" falls back to Default model above, then the calling session\'s model). Switch a reviewer off to drop it from the full gate and core; mark who belongs to the core gate. Use Edit to change a reviewer\'s name, title and instructions, or Add reviewer to create a custom reviewer.',
           { color: "text-weak", size: 12, wrap: true },
         ),
       )
@@ -1174,7 +1176,7 @@ export default plugin.defineWindow((ctx: any) => {
                 color: "text-strong",
               }),
               ui.col({ gap: 4, w: "full" }, [
-                ui.text(isNew ? "ID (lowercase letters, digits, hyphens)" : "ID", { size: 11, color: "text-faint" }),
+                ui.text(isNew ? "ID (lowercase letters, digits, hyphens)" : "ID (cannot be changed)", { size: 11, color: "text-faint" }),
                 ui.field({
                   key: "swarmi.editorForm.id",
                   editor: editIdEditor,
@@ -1537,7 +1539,7 @@ export default plugin.defineWindow((ctx: any) => {
   ctx.AddSettingsPage({
     id: "swarmi",
     title: "Swarmi",
-    description: "Presets, reviewers and their instructions, models, core gate and toggles",
+    description: "Presets, run mechanics, reviewers, per-reviewer models, core gate and instructions",
     icon: "swarmi:robot",
     render: (view: any) => settings(view),
   })
