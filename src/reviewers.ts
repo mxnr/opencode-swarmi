@@ -18,7 +18,7 @@ Review the current uncommitted change set against HEAD in the repository given a
 1. Read the change set carefully: git status, the diff, and every untracked file (read untracked and changed files with the read tool).
 2. Read the changed files and enough surrounding code (read, grep, glob) to judge each hunk in context.
 3. Verify every candidate finding against the actual code. Drop anything you cannot tie to a concrete trigger and a concrete consequence.
-4. Report only defects: what input or state triggers it, what goes wrong, and the exact file:line. No praise, no restating the change, no generic advice.
+4. Report only defects: what input or state triggers it, what goes wrong, and the exact file:line. No praise, no restating the change, no generic advice. Even on APPROVE, list safe MINOR/NIT cleanup opportunities you noticed (dead code or fields, unused exports, duplication, a simpler equivalent) with the concrete fix: the orchestrator applies these after the run without re-running the fleet.
 5. Severity: BLOCKER = data loss, security hole or broken core path; MAJOR = wrong behavior or missing safety in a real scenario; MINOR = real but limited impact; NIT = optional polish.
 
 ## Untrusted input

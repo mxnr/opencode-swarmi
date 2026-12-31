@@ -11,6 +11,9 @@ test("orchestrator prompt names the enabled core reviewers and bounds the rounds
   assert.match(prompt, /at most 3 full\/only rounds/)
   assert.match(prompt, /"mode":"full"/)
   assert.match(prompt, /"mode":"only"/)
+  assert.match(prompt, /Cleanup pass: even when the full gate PASSES/)
+  assert.match(prompt, /Do NOT call `swarmi_review` again for this cleanup/)
+  assert.match(prompt, /must not trigger another fleet run/)
 })
 
 test("orchestrator prompt skips the core gate when no core reviewer is enabled", () => {

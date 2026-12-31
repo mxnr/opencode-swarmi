@@ -1,7 +1,8 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { isValidCustomId, resolveReviewerKey } from "./config.ts"
+import { formatCost, formatCount, formatDuration, type ReviewerDetail, type ReviewerLogEntry } from "./detail.ts"
 import { SwarmiRpc } from "./rpc.ts"
 
 type FleetStatus = "queued" | "working" | "approve" | "block" | "error"
@@ -84,7 +85,10 @@ function colorOf(theme: any, status: FleetStatus) {
  * Colour emoji keep their own colours in terminals, so the semantic colour
  * lives on the glyph next to the robot.
  */
-function FleetStrip(props: { state: FleetState | null }) {
+function FleetStrip(props: {
+  state: FleetState | null
+  onOpen?: (agent: FleetAgent, runId: string) => void
+}) {
   const ctx = usePlugin()
   const agents = createMemo(() => props.state?.agents ?? [])
   const working = createMemo(() => agents().some((a) => a.status === "working"))
@@ -92,24 +96,26 @@ function FleetStrip(props: { state: FleetState | null }) {
 
   return (
     <Show when={agents().length > 0}>
-      <text>
-        <span style={{ fg: ctx.theme.text.faint }}>swarm </span>
+      <box style={{ flexDirection: "row" }}>
+        <text fg={ctx.theme.text.faint}>swarm </text>
         <For each={agents()}>
           {(agent) => (
-            <>
-              <span>🤖</span>
-              <span
-                style={{
-                  fg: colorOf(ctx.theme, agent.status),
-                  bold: agent.status === "approve" || agent.status === "block",
-                }}
-              >
-                {glyphOf(agent.status, frame())}
-              </span>
-            </>
+            <box flexShrink={0} onMouseUp={() => props.onOpen?.(agent, props.state?.runId ?? "")}>
+              <text>
+                <span>🤖</span>
+                <span
+                  style={{
+                    fg: colorOf(ctx.theme, agent.status),
+                    bold: agent.status === "approve" || agent.status === "block",
+                  }}
+                >
+                  {glyphOf(agent.status, frame())}
+                </span>
+              </text>
+            </box>
           )}
         </For>
-      </text>
+      </box>
     </Show>
   )
 }
@@ -118,7 +124,10 @@ function FleetStrip(props: { state: FleetState | null }) {
  * Sidebar section (session sidebar where context / usage live):
  * header + one row per reviewer: robot, status glyph, short name.
  */
-function FleetSidebar(props: { state: FleetState | null }) {
+function FleetSidebar(props: {
+  state: FleetState | null
+  onOpen?: (agent: FleetAgent, runId: string) => void
+}) {
   const ctx = usePlugin()
   const agents = createMemo(() => props.state?.agents ?? [])
   const working = createMemo(() => agents().some((a) => a.status === "working"))
@@ -146,25 +155,225 @@ function FleetSidebar(props: { state: FleetState | null }) {
         </text>
         <For each={agents()}>
           {(agent) => (
-            <text>
-              <span>🤖</span>
-              <span
-                style={{
-                  fg: colorOf(ctx.theme, agent.status),
-                  bold: agent.status === "approve" || agent.status === "block",
-                }}
-              >
-                {glyphOf(agent.status, frame())}
-              </span>
-              <span style={{ fg: ctx.theme.text.base }}> {agent.name ?? agent.id}</span>
-              <Show when={agent.ms !== undefined}>
-                <span style={{ fg: ctx.theme.text.faint }}> {(agent.ms! / 1000).toFixed(0)}s</span>
-              </Show>
-            </text>
+            <box onMouseUp={() => props.onOpen?.(agent, props.state?.runId ?? "")}>
+              <text>
+                <span>🤖</span>
+                <span
+                  style={{
+                    fg: colorOf(ctx.theme, agent.status),
+                    bold: agent.status === "approve" || agent.status === "block",
+                  }}
+                >
+                  {glyphOf(agent.status, frame())}
+                </span>
+                <span style={{ fg: ctx.theme.text.base }}> {agent.name ?? agent.id}</span>
+                <Show when={agent.ms !== undefined}>
+                  <span style={{ fg: ctx.theme.text.faint }}> {(agent.ms! / 1000).toFixed(0)}s</span>
+                </Show>
+              </text>
+            </box>
           )}
         </For>
       </box>
     </Show>
+  )
+}
+
+function detailStatus(theme: any, status: string) {
+  switch (status) {
+    case "working":
+      return { label: "RUNNING", color: theme.text.feedback.info.base }
+    case "approve":
+      return { label: "APPROVED", color: theme.text.feedback.success.base }
+    case "block":
+      return { label: "BLOCKED", color: theme.text.feedback.error.base }
+    case "error":
+      return { label: "MISSING", color: theme.text.feedback.warning.base }
+    case "queued":
+      return { label: "QUEUED", color: theme.text.faint }
+    default:
+      return { label: String(status || "unknown").toUpperCase(), color: theme.text.muted }
+  }
+}
+
+function detailLogStyle(theme: any, entry: ReviewerLogEntry) {
+  if (entry.kind === "tool") {
+    if (entry.state === "error") return { glyph: "✖", color: theme.text.feedback.error.base, textColor: theme.text.base }
+    if (entry.state === "running") return { glyph: "…", color: theme.text.feedback.info.base, textColor: theme.text.base }
+    return { glyph: "✔", color: theme.text.feedback.success.base, textColor: theme.text.base }
+  }
+  if (entry.kind === "reasoning") return { glyph: "✧", color: theme.text.muted, textColor: theme.text.muted }
+  if (entry.kind === "text") return { glyph: "›", color: theme.text.faint, textColor: theme.text.base }
+  if (entry.kind === "prompt") return { glyph: "▶", color: theme.text.faint, textColor: theme.text.muted }
+  if (entry.kind === "error") return { glyph: "✖", color: theme.text.feedback.error.base, textColor: theme.text.feedback.error.base }
+  return { glyph: "•", color: theme.text.faint, textColor: theme.text.muted }
+}
+
+function ReviewerDetailDialog(props: {
+  context: Plugin.Context
+  reviewerId: string
+  runId: string
+  load: (reviewerId: string, runId: string) => Promise<{ raw: string; detail: ReviewerDetail | null }>
+}) {
+  const context = props.context
+  const theme = context.theme
+  const [detail, setDetail] = createSignal<ReviewerDetail | null>(null)
+  const [error, setError] = createSignal("")
+  const [loading, setLoading] = createSignal(true)
+  const [clock, setClock] = createSignal(Date.now())
+  const [scroll, setScroll] = createSignal<any>()
+  let stopped = false
+  let lastRaw = ""
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let disposeLayer: (() => void) | undefined
+  const maxHeight = () => {
+    const h = context.renderer?.height ?? 24
+    return Math.max(8, Math.min(Math.floor(h * 0.6), h - 16))
+  }
+  onMount(() => {
+    try {
+      if (typeof context.ui.dialog.set === "function") context.ui.dialog.set({ size: "large", centered: true } as any)
+    } catch {
+      // Older TUI hosts may not support resizing the dialog.
+    }
+    let errors = 0
+    let missing = 0
+    const poll = async () => {
+      if (stopped) return
+      try {
+        const result = await props.load(props.reviewerId, props.runId)
+        if (stopped) return
+        errors = 0
+        if (result.raw !== lastRaw) {
+          lastRaw = result.raw
+          setDetail(result.detail)
+        }
+        if (result.detail) missing = 0
+        else missing += 1
+        setClock(Date.now())
+        setError("")
+        setLoading(false)
+        const current = result.detail
+        if (current && (current.status === "working" || current.status === "queued")) {
+          timer = setTimeout(poll, 600)
+        } else if (!current && missing < 4) {
+          timer = setTimeout(poll, 4000)
+        }
+      } catch (err) {
+        if (stopped) return
+        errors += 1
+        setError(err instanceof Error ? err.message : String(err))
+        setLoading(false)
+        if (errors < 4) timer = setTimeout(poll, 4000)
+      }
+    }
+    void poll()
+  })
+  onCleanup(() => {
+    stopped = true
+    if (timer) clearTimeout(timer)
+    try {
+      disposeLayer?.()
+    } catch {}
+  })
+  try {
+    const layer = context.keymap.layer(() => ({
+      mode: "modal",
+      priority: 20,
+      commands: [
+        ...["up", "k"].map((bind) => ({ bind, title: "Scroll up", group: "Dialog", run: () => scroll()?.scrollBy(-1) })),
+        ...["down", "j"].map((bind) => ({ bind, title: "Scroll down", group: "Dialog", run: () => scroll()?.scrollBy(1) })),
+        { bind: "pageup", title: "Previous page", group: "Dialog", run: () => scroll()?.scrollBy(-maxHeight()) },
+        { bind: "pagedown", title: "Next page", group: "Dialog", run: () => scroll()?.scrollBy(maxHeight()) },
+      ],
+    })) as any
+    if (typeof layer === "function") disposeLayer = layer
+  } catch {}
+  const status = () => detailStatus(theme, detail()?.status ?? "queued")
+  const tokens = () => detail()?.tokens ?? { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+  const elapsed = () => {
+    const d = detail()
+    if (!d) return undefined
+    if (typeof d.ms === "number") return d.ms
+    if (d.status === "working" || d.status === "queued") return d.startedAt ? Math.max(0, clock() - d.startedAt) : undefined
+    if (typeof d.startedAt === "number" && typeof d.finishedAt === "number") return Math.max(0, d.finishedAt - d.startedAt)
+    return undefined
+  }
+  const activityText = () => {
+    const d = detail()
+    if (!d) return ""
+    if (d.status === "working" || d.status === "queued") return d.activity || (d.status === "queued" ? "Waiting for a free slot…" : "Working…")
+    if (d.status === "approve") return "Approved"
+    if (d.status === "block") return "Blocked — findings in the report below"
+    return d.error ? `Error: ${d.error}` : "Error"
+  }
+  return (
+    <box flexDirection="column" paddingLeft={3} paddingRight={3} paddingBottom={1} gap={1}>
+      <box flexDirection="row" justifyContent="space-between" gap={1}>
+        <text fg={theme.text.base}>
+          <b>🤖 {detail()?.name ?? props.reviewerId}</b>
+          {detail()?.title ? <span style={{ fg: theme.text.muted }}> · {detail()!.title}</span> : ""}
+        </text>
+        <text fg={theme.text.muted} onMouseUp={() => context.ui.dialog.clear()}>esc</text>
+      </box>
+      {detail()?.model ? <text fg={theme.text.muted}>{detail()!.model}</text> : null}
+      <Show
+        when={detail()}
+        fallback={
+          <text fg={error() ? theme.text.feedback.error.base : theme.text.muted} wrapMode="word">
+            {error() ? `Could not load reviewer details: ${error()}` : loading() ? "Loading reviewer details…" : "Reviewer details are not available for this run."}
+          </text>
+        }
+      >
+        <text>
+          <span style={{ fg: status().color, bold: true }}>{status().label}</span>
+          <span style={{ fg: theme.text.base }}> · {activityText()}</span>
+          {elapsed() !== undefined ? <span style={{ fg: theme.text.faint }}> · {formatDuration(elapsed()!)}</span> : ""}
+        </text>
+        <text>
+          <span style={{ fg: theme.text.muted }}>Tokens </span>
+          <span style={{ fg: theme.text.base, bold: true }}>{formatCount(tokens().total)}</span>
+          <span style={{ fg: theme.text.faint }}> · {detail()?.steps ?? 0} step{(detail()?.steps ?? 0) === 1 ? "" : "s"}</span>
+          {(detail()?.cost ?? 0) > 0 ? <span style={{ fg: theme.text.muted }}> · {formatCost(detail()!.cost ?? 0)}</span> : ""}
+        </text>
+        <text fg={theme.text.muted} wrapMode="word">
+          {`input ${formatCount(tokens().input)} · output ${formatCount(tokens().output)} · reasoning ${formatCount(tokens().reasoning)} · cache read ${formatCount(tokens().cacheRead)} · cache write ${formatCount(tokens().cacheWrite)}`}
+        </text>
+        <Show when={error() && detail()}>
+          <text fg={theme.text.feedback.warning.base} wrapMode="word">
+            {`Update failed — showing last known details: ${error()}`}
+          </text>
+        </Show>
+        <Show when={detail()?.error}><text fg={theme.text.feedback.error.base} wrapMode="word">{detail()!.error}</text></Show>
+        <scrollbox ref={setScroll} maxHeight={maxHeight()} contentOptions={{ minHeight: 0 }} scrollbarOptions={{ visible: false }}>
+          <box flexDirection="column" gap={1}>
+            <Show when={detail()?.report}>
+              <text fg={theme.text.feedback.info.base}><b>Report</b></text>
+              <text fg={theme.text.base} wrapMode="word">{detail()!.report}</text>
+            </Show>
+            <text fg={theme.text.feedback.info.base}><b>Activity log</b></text>
+            <Show
+              when={(detail()?.log ?? []).length > 0}
+              fallback={<text fg={theme.text.muted} wrapMode="word">{detail()?.status === "queued" ? "Waiting for a free slot — no activity yet." : "No activity recorded."}</text>}
+            >
+              <For each={detail()?.log ?? []}>
+                {(entry) => {
+                  const style = detailLogStyle(theme, entry)
+                  return (
+                    <text fg={theme.text.base} wrapMode="word">
+                      {entry.at !== undefined ? <span style={{ fg: theme.text.faint }}>{`+${(entry.at! / 1000).toFixed(1)}s `}</span> : ""}
+                      <span style={{ fg: style.color, bold: entry.kind === "error" }}>{style.glyph} </span>
+                      <span style={{ fg: style.textColor }}>{entry.text}</span>
+                    </text>
+                  )
+                }}
+              </For>
+            </Show>
+          </box>
+        </scrollbox>
+      </Show>
+      <text fg={theme.text.faint}>up/down scroll · esc close</text>
+    </box>
   )
 }
 
@@ -174,11 +383,58 @@ export default Plugin.define({
     const [settings, setSettings] = context.storage.store("swarmi.ui", {
       initial: { enabled: true },
     })
-    const [state, setState] = createSignal<FleetState | null>(null)
+    const [states, setStates] = createSignal<Record<string, FleetState>>({})
     const rpc = context.client.rpc(SwarmiRpc)
     let lastRaw = ""
+    let stateVersion = ""
     let seq = 0
     let applied = 0
+
+    function stateFor(sessionID?: string): FleetState | null {
+      if (sessionID === undefined) return null
+      const all = states()
+      return Object.hasOwn(all, sessionID) ? (all[sessionID] ?? null) : null
+    }
+
+    function latestState(): FleetState | null {
+      let latest: FleetState | null = null
+      let latestAt = -Infinity
+      for (const candidate of Object.values(states())) {
+        if (!candidate) continue
+        const at = candidate.finishedAt ?? candidate.startedAt ?? 0
+        if (at >= latestAt) {
+          latest = candidate
+          latestAt = at
+        }
+      }
+      return latest
+    }
+
+    function currentSessionID(): string | undefined {
+      try {
+        const route = context.ui.router.current()
+        if (route.type === "session") return route.sessionID
+      } catch {
+        // Router may be unavailable while the TUI reloads.
+      }
+      return undefined
+    }
+
+    function slotSessionID(props: any): string | undefined {
+      if (typeof props?.sessionID === "string") return props.sessionID
+      if (typeof props?.sessionId === "string") return props.sessionId
+      return undefined
+    }
+
+    function currentState(): FleetState | null {
+      const id = currentSessionID()
+      return id === undefined ? latestState() : stateFor(id)
+    }
+
+    function slotState(props: any): FleetState | null {
+      const id = slotSessionID(props)
+      return id === undefined ? latestState() : stateFor(id)
+    }
 
     /** Bound every RPC so a hung server plugin cannot stall the UI or the poll loop. */
     async function callWithTimeout<T>(run: () => Promise<T>, ms = 10_000): Promise<T | null> {
@@ -200,18 +456,77 @@ export default Plugin.define({
       // Requests can overlap (timer + `changed` event); never apply an older response.
       const mine = ++seq
       try {
-        const res: any = await callWithTimeout(() => rpc.getState({}))
+        const res: any = await callWithTimeout(() =>
+          rpc.getStates(stateVersion ? { version: stateVersion } : {}),
+        )
         if (!res) return
         if (mine < applied) return
         applied = mine
-        const raw = typeof res?.state === "string" ? res.state : JSON.stringify(res?.state ?? null)
-        if (raw === lastRaw) return
+        const version = typeof res?.version === "string" ? res.version : ""
+        if (res?.states === "") {
+          if (version) stateVersion = version
+          return
+        }
+        const raw = typeof res?.states === "string" ? res.states : ""
+        if (!raw) return
+        if (raw === lastRaw) {
+          if (version) stateVersion = version
+          return
+        }
         const parsed = JSON.parse(raw)
         lastRaw = raw
-        setState(parsed && typeof parsed === "object" ? (parsed as FleetState) : null)
+        if (version) stateVersion = version
+        setStates(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, FleetState>) : {})
       } catch {
         // The server plugin may be unavailable while it reloads.
       }
+    }
+
+    async function loadReviewerDetail(
+      reviewerId: string,
+      runId: string,
+    ): Promise<{ raw: string; detail: ReviewerDetail | null }> {
+      const res: any = await callWithTimeout(() => rpc.getReviewer({ reviewerId, runId }), 8000)
+      if (!res) throw new Error("request timed out")
+      if (typeof res.reviewer !== "string") {
+        const rawError = res?.json?.error ?? res?.error
+        throw new Error(typeof rawError === "string" ? rawError : `getReviewer failed (${res?.status ?? "?"})`)
+      }
+      const raw = res.reviewer
+      let parsed: unknown = null
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        throw new Error("getReviewer returned an invalid JSON payload")
+      }
+      return { raw, detail: parsed && typeof parsed === "object" ? (parsed as ReviewerDetail) : null }
+    }
+
+    function openReviewerDetail(reviewerId: string, runId?: string) {
+      const current = runId
+        ? (Object.values(states()).find((candidate) => candidate?.runId === runId) ?? null)
+        : currentState()
+      if (!current) {
+        context.ui.toast.show({ message: "Swarmi: no review run in this session", variant: "info" })
+        return
+      }
+      const query = reviewerId.trim().toLowerCase()
+      const exact = current.agents.find(
+        (candidate) => candidate.id.toLowerCase() === query || candidate.id.toLowerCase() === `rv-${query}`,
+      )
+      const agent = exact ?? current.agents.find((candidate) => String(candidate.name ?? "").toLowerCase() === query)
+      if (!agent) {
+        context.ui.toast.show({ message: `Swarmi: unknown reviewer "${reviewerId}"`, variant: "error" })
+        return
+      }
+      context.ui.dialog.show(() => (
+        <ReviewerDetailDialog
+          context={context}
+          reviewerId={agent.id}
+          runId={current.runId}
+          load={loadReviewerDetail}
+        />
+      ))
     }
 
     // `changed` events are the fast path; polling is adaptive so an idle TUI
@@ -222,7 +537,9 @@ export default Plugin.define({
     function arm() {
       if (timer) clearTimeout(timer)
       if (stopped) return
-      const running = state()?.status === "running"
+      const running =
+        currentState()?.status === "running" ||
+        Object.values(states()).some((candidate) => candidate?.status === "running")
       const ms = !settings.enabled ? POLL_HIDDEN_MS : running ? POLL_MS : POLL_IDLE_MS
       timer = setTimeout(() => {
         void refresh().finally(arm)
@@ -595,6 +912,34 @@ export default Plugin.define({
           },
         },
         {
+          id: "swarmi.inspect",
+          title: "Swarmi: inspect a reviewer (tokens, activity, log)",
+          group: "Swarmi",
+          palette: true,
+          slash: { name: "swarmi-inspect", arguments: true },
+          run: async (input) => {
+            const arg = (input ?? "").trim()
+            if (arg) {
+              openReviewerDetail(arg)
+              return
+            }
+            const current = currentState()
+            if (!current || current.agents.length === 0) {
+              context.ui.toast.show({ message: "Swarmi: no review run in this session", variant: "info" })
+              return
+            }
+            const pick = await context.ui.dialog.select<string>({
+              title: "Swarmi · inspect reviewer",
+              options: current.agents.map((agent) => ({
+                title: agent.name ?? agent.id,
+                value: agent.id,
+                description: `${agent.status}${agent.ms !== undefined ? ` · ${(agent.ms / 1000).toFixed(0)}s` : ""}`,
+              })),
+            })
+            if (pick) openReviewerDetail(pick)
+          },
+        },
+        {
           id: "swarmi.config",
           title: "Swarmi: configure reviewer models",
           group: "Swarmi",
@@ -667,20 +1012,26 @@ export default Plugin.define({
 
     const stopPromptFooter = context.ui.slot({
       append: "prompt.footer.status",
-      render: () => (
-        <Show when={settings.enabled}>
-          <FleetStrip state={state()} />
-        </Show>
-      ),
+      render: (props: any) => {
+        const state = () => slotState(props)
+        return (
+          <Show when={settings.enabled && state()}>
+            <FleetStrip state={state()} onOpen={(agent, runId) => openReviewerDetail(agent.id, runId)} />
+          </Show>
+        )
+      },
     })
 
     const stopSidebar = context.ui.slot({
       append: "sidebar.content",
-      render: () => (
-        <Show when={settings.enabled}>
-          <FleetSidebar state={state()} />
-        </Show>
-      ),
+      render: (props: any) => {
+        const state = () => slotState(props)
+        return (
+          <Show when={settings.enabled && state()}>
+            <FleetSidebar state={state()} onOpen={(agent, runId) => openReviewerDetail(agent.id, runId)} />
+          </Show>
+        )
+      },
     })
 
     return () => {

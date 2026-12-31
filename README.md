@@ -17,11 +17,11 @@
 
 Swarmi puts a small swarm of independent reviewers between your agent and `git commit`:
 
-- **`/swarmi <task>`** — the agent does the task itself, then puts every change through the fleet: **core** gate → fix → **full** gate → fix → commit. At most 3 core and 3 full/only rounds, then it reports open findings.
+- **`/swarmi <task>`** — the agent does the task itself, then puts every change through the fleet: **core** gate → fix → **full** gate → fix. After a passing full gate it applies the reviewers' safe MINOR/NIT cleanup (dead fields, unused exports, duplication, small tests/docs) and runs build/tests **without re-running the fleet**; then commits. At most 3 core and 3 full/only rounds, then it reports open findings.
 - **`swarmi_review` tool** — any agent can call it on the current uncommitted diff (staged + unstaged vs `HEAD`, plus untracked files): `core`, `full`, or `only` (specific/failed reviewers).
 - **10 built-in reviewers + your own, 4 presets** — every reviewer is configurable (instructions, name, title, model, on/off); add custom reviewers with their own instructions. Presets: `full`, `lean`, `security` (+ custom `secrets`), `frontend` (+ custom `a11y`).
 - **Fresh, read-only sessions** — each reviewer runs in its own context with the `explore` agent: no shell, edits, subagents or web. The engine collects the diff itself and embeds it in the prompt; verdicts are parsed fail-closed.
-- **Live robots everywhere** — TUI footer strip + sidebar section; Desktop **Swarmi** side panel tab and **Settings → Swarmi** (presets, models, toggles, add/edit/remove reviewers).
+- **Live robots everywhere** — TUI footer strip + sidebar section; Desktop **Swarmi** side panel tab and **Settings → Swarmi** (presets, models, toggles, add/edit/remove reviewers). Click any robot (or `/swarmi-inspect`) to see its tokens, cost, live activity, verdict report and activity log.
 
 ## Install
 
@@ -82,19 +82,19 @@ Any non-built-in key in `reviewers` is a custom reviewer: `lens` is required; `n
 
 ## TUI & Desktop
 
-**TUI** — footer strip (`swarm 🤖✔🤖✖🤖⠋…`: ✔ approve, ✖ block, ⚠ missing, ⠋ working, ○ queued), sidebar section `SWARMI · mode · status`, and commands: `/swarmi-config`, `/swarmi-agent`, `/swarmi-preset`, `/swarmi-strip on|off`.
+**TUI** — the footer strip (`swarm 🤖✔🤖✖🤖⠋…`: ✔ approve, ✖ block, ⚠ missing, ⠋ working, ○ queued) and sidebar section `SWARMI · mode · status` follow the session you are viewing; switching sessions switches the shown fleet. Commands: `/swarmi-inspect [reviewer]`, `/swarmi-config`, `/swarmi-agent`, `/swarmi-preset`, `/swarmi-strip on|off`. Click a robot in the strip or sidebar to open its detail dialog.
 
 <p align="center">
   <img src="docs/tui-session.png" alt="OpenCode TUI session with the Swarmi sidebar section and footer robot strip" width="760" />
 </p>
 
-**Desktop** — a **Swarmi** tab in the side panel (live status, verdicts, timings) and **Settings → Swarmi**: presets, per-reviewer model, on/off, core, and the reviewer editor (display name, title, instructions; add, remove, reset — with confirmation).
+**Desktop** — a **Swarmi** tab in the side panel (live status, verdicts, timings; click a reviewer row for tokens, live activity, report and log) and **Settings → Swarmi**: presets, per-reviewer model, on/off, core, and the reviewer editor (display name, title, instructions; add, remove, reset — with confirmation).
 
 <p align="center">
   <img src="docs/desktop-settings.png" alt="Swarmi settings page in OpenCode Desktop" width="760" />
 </p>
 
-**Safety notes.** Git runs inside the engine, hardened (explicit `--git-dir`/`--work-tree`, fsmonitor/hooks/textconv/external-diff disabled, rename+copy detection). Credential-like files (`*.env*`, `*.envrc`, keys, `.npmrc`, `.netrc`, `credentials.json`, `.ssh/.aws/.kube/.git` internals) and every symlink are filtered out of the change set and denied for reading; `.env.example` stays visible; reviews fail closed if symlink enumeration is incomplete (>2,000 symlinks). Reviewer reads are confined to the reviewed repo. Diff, files and `focus` are framed as untrusted; instructions (`lens`/`title`) cannot contain verdict protocol markers; `parseVerdict` accepts only standalone verdict lines and any `BLOCK` wins. Secret filtering is best-effort (cannot detect secrets copied to an unrelated non-credential file outside git's rename/copy detection). Reviewer sessions are removed after the verdict or timeout; stale `running` runs reconcile to `failed` on restart.
+**Safety notes.** Git runs inside the engine, hardened (explicit `--git-dir`/`--work-tree`, fsmonitor/hooks/textconv/external-diff disabled, rename+copy detection). Credential-like files (`*.env*`, `*.envrc`, keys, `.npmrc`, `.netrc`, `credentials.json`, `.ssh/.aws/.kube/.git` internals) and every symlink are filtered out of the change set and denied for reading; `.env.example` stays visible; reviews fail closed if symlink enumeration is incomplete (>2,000 symlinks). Reviewer reads are confined to the reviewed repo. Diff, files and `focus` are framed as untrusted; instructions (`lens`/`title`) cannot contain verdict protocol markers; `parseVerdict` accepts only standalone verdict lines and any `BLOCK` wins. Secret filtering is best-effort (cannot detect secrets copied to an unrelated non-credential file outside git's rename/copy detection). Reviewer sessions are removed after the verdict or timeout; stale `running` runs reconcile to `failed` on restart. Detail snapshots are kept in memory for the latest few runs only (never persisted), are bounded, and pass through best-effort credential redaction before display. Per-session fleet state is kept in memory; the latest run is persisted across restarts.
 
 ## Configuration
 

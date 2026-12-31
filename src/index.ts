@@ -70,7 +70,15 @@ export default Plugin.define({
     }
 
     rpcRegistration = (await ctx.rpc.register(SwarmiRpc, {
-      getState: async () => ({ state: JSON.stringify(engine.getState()) }),
+      getState: async (input) => ({ state: JSON.stringify(engine.getState(input?.sessionID)) }),
+      getStates: async (input) => {
+        const version = engine.getStatesVersion()
+        if (typeof input?.version === "string" && input.version === version) return { states: "", version }
+        return { states: JSON.stringify(engine.getStates()), version }
+      },
+      getReviewer: async (input) => ({
+        reviewer: JSON.stringify(await engine.getReviewer(input?.runId, input?.reviewerId)),
+      }),
       getConfig: async () => ({ config: JSON.stringify(await loadConfig(ctx)) }),
       listPresets: async () => ({ presets: JSON.stringify(listPresets()) }),
       applyPreset: async (input) => applyPresetById(input.id),

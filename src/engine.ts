@@ -3,6 +3,15 @@ import type { Plugin } from "@opencode/plugin"
 import { CREDENTIAL_READ_PATTERNS, collectChangeSet, formatChangeSet } from "./changes.ts"
 import { loadConfig, resolveReviewerKey, type ModelRef, type ReviewerConfig, type SwarmiConfig } from "./config.ts"
 import { buildReviewerPrompt, parseVerdict } from "./reviewers.ts"
+import {
+  MAX_LOG_ENTRIES,
+  boundForRedaction,
+  buildReviewerSnapshot,
+  emptyTokens,
+  formatModel,
+  redactSecrets,
+  type ReviewerDetail,
+} from "./detail.ts"
 import { STATE_KEY, type AgentState, type RunMode, type RunState } from "./state.ts"
 
 /**
@@ -122,6 +131,15 @@ function clip(text: string, max = MAX_REPORT_CHARS): string {
   return `${text.slice(0, max)}\n… (truncated)`
 }
 
+function sessionStateKey(sessionID?: string): string {
+  return typeof sessionID === "string" ? sessionID : ""
+}
+
+function cleanErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error)
+  return redactSecrets(boundForRedaction(raw, 2000))
+}
+
 function newRunId(): string {
   return `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
@@ -152,10 +170,16 @@ function recount(state: RunState): void {
 
 export class SwarmiEngine {
   private state: RunState | null = null
+  private readonly states = new Map<string, RunState>()
+  private readonly statesEpoch = Math.random().toString(36).slice(2, 10)
+  private statesVersion = 0
   private running: Promise<ReviewOutcome> | null = null
   private disposed = false
   private readonly activeSessions = new Set<string>()
   private readonly listeners: Array<(state: RunState) => void> = []
+  /** In-memory reviewer details for the most recent runs (bounded; never persisted). */
+  private readonly details = new Map<string, Map<string, ReviewerDetail>>()
+  private readonly detailDirectories = new Map<string, string>()
 
   constructor(private readonly ctx: Plugin.Context) {}
 
@@ -188,6 +212,7 @@ export class SwarmiEngine {
           ...state.agents.filter((a) => a.status === "error").map((a) => `${a.id}(MISSING)`),
         ]
         this.state = state
+        this.rememberState(sessionStateKey(state.sessionID), state)
         try {
           await this.ctx.storage.set(STATE_KEY, JSON.parse(JSON.stringify(state)))
         } catch {
@@ -196,6 +221,7 @@ export class SwarmiEngine {
         return
       }
       this.state = state
+      this.rememberState(sessionStateKey(state.sessionID), state)
     } catch {
       // A missing or unreadable stored run is not an error.
     }
@@ -229,8 +255,107 @@ export class SwarmiEngine {
     }
   }
 
-  getState(): RunState | null {
-    return this.state
+  /** Latest run state, or the state for one parent session when `sessionID` is given. */
+  getState(sessionID?: string): RunState | null {
+    if (sessionID === undefined) return this.state
+    return this.states.get(sessionID) ?? null
+  }
+
+  /** All remembered session states (keyed by parent session id; "" for sessionless runs). */
+  getStates(): Record<string, RunState> {
+    return Object.fromEntries(this.states)
+  }
+
+  getStatesVersion(): string {
+    return `${this.statesEpoch}:${this.statesVersion}`
+  }
+
+  private rememberState(key: string, state: RunState): void {
+    if (this.states.has(key)) this.states.delete(key)
+    this.states.set(key, state)
+    this.statesVersion += 1
+    while (this.states.size > 50) {
+      let oldest: string | undefined
+      for (const candidate of this.states.keys()) {
+        if (candidate === key) continue
+        oldest = candidate
+        break
+      }
+      if (oldest === undefined) break
+      this.states.delete(oldest)
+    }
+  }
+
+  private updateDetail(runId: string, reviewerId: string, patch: Partial<ReviewerDetail>): void {
+    const detail = this.details.get(runId)?.get(reviewerId)
+    if (detail) Object.assign(detail, patch)
+  }
+
+  /**
+   * Detail snapshot for one reviewer: the stored terminal snapshot, or a live rebuild from
+   * the running reviewer session while it is still working. Details live only in memory for
+   * the latest few runs; unknown runs return null.
+   */
+  async getReviewer(runId?: string, reviewerId?: string): Promise<ReviewerDetail | null> {
+    const query = typeof reviewerId === "string" ? reviewerId.trim().toLowerCase() : ""
+    if (!query) return null
+    const targetRun = typeof runId === "string" && runId ? runId : this.state?.runId
+    if (!targetRun) return null
+    const map = this.details.get(targetRun)
+    if (!map) return null
+    let detail: ReviewerDetail | undefined
+    for (const [id, candidate] of map) {
+      if (id.toLowerCase() === query || id.toLowerCase() === `rv-${query}`) {
+        detail = candidate
+        break
+      }
+    }
+    if (!detail) {
+      for (const candidate of map.values()) {
+        if (candidate.name.toLowerCase() === query) {
+          detail = candidate
+          break
+        }
+      }
+    }
+    if (!detail) return null
+    let runState: RunState | null = null
+    for (const candidate of this.states.values()) {
+      if (candidate.runId === targetRun) {
+        runState = candidate
+        break
+      }
+    }
+    const current = runState?.agents.find((a) => a.id === detail!.id)
+    if (!this.disposed && current?.sessionID && detail.status === "working") {
+      try {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const messages: any = await Promise.race([
+          Promise.resolve().then(() => this.ctx.session.context({ sessionID: current.sessionID! })).catch(() => null),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), 1500)
+            ;(timer as any)?.unref?.()
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer)
+        })
+        if (messages && detail.status === "working") {
+          const snap = buildReviewerSnapshot(messages, {
+            startedAt: detail.startedAt,
+            directory: this.detailDirectories.get(targetRun),
+            working: true,
+          })
+          if (snap.tokens.total >= detail.tokens.total) detail.tokens = snap.tokens
+          if (snap.cost >= detail.cost) detail.cost = snap.cost
+          if (snap.steps >= detail.steps) detail.steps = snap.steps
+          if (snap.log.length > 0) detail.log = snap.log
+          detail.activity = snap.activity || detail.activity
+        }
+      } catch {
+        // Live read is best-effort; keep the last known snapshot.
+      }
+    }
+    return JSON.parse(JSON.stringify(detail)) as ReviewerDetail
   }
 
   onChange(listener: (state: RunState) => void): void {
@@ -239,6 +364,7 @@ export class SwarmiEngine {
 
   private async publish(): Promise<void> {
     if (!this.state || this.disposed) return
+    this.rememberState(sessionStateKey(this.state.sessionID), this.state)
     try {
       await this.ctx.storage.set(STATE_KEY, JSON.parse(JSON.stringify(this.state)))
     } catch {
@@ -369,6 +495,31 @@ export class SwarmiEngine {
       agents,
     }
     this.state = state
+    const detailMap = new Map<string, ReviewerDetail>()
+    for (const agent of agents) {
+      const reviewer = cfg.reviewers[agent.id]
+      detailMap.set(agent.id, {
+        id: agent.id,
+        runId: state.runId,
+        name: agent.name,
+        ...(reviewer?.title ? { title: reviewer.title } : {}),
+        ...(formatModel(models.get(agent.id)) ? { model: formatModel(models.get(agent.id)) } : {}),
+        status: "queued",
+        activity: "Waiting for a free slot…",
+        tokens: emptyTokens(),
+        cost: 0,
+        steps: 0,
+        log: [],
+      })
+    }
+    this.details.set(state.runId, detailMap)
+    this.detailDirectories.set(state.runId, changes.directory)
+    for (const oldRunId of [...this.details.keys()]) {
+      if (this.details.size <= 8) break
+      if (oldRunId === state.runId) continue
+      this.details.delete(oldRunId)
+      this.detailDirectories.delete(oldRunId)
+    }
     await this.publish()
 
     const agentByID = new Map(agents.map((a) => [a.id, a]))
@@ -380,7 +531,14 @@ export class SwarmiEngine {
         const wave = selectedIDs.slice(index, index + cfg.parallel)
         for (const id of wave) {
           const agent = agentByID.get(id)
-          if (agent) agent.status = "working"
+          if (agent) {
+            agent.status = "working"
+            this.updateDetail(state.runId, id, {
+              status: "working",
+              startedAt: Date.now(),
+              activity: "Starting session…",
+            })
+          }
         }
         await this.publish()
         // publish() yields; re-check so a dispose during it never starts a new wave.
@@ -417,11 +575,20 @@ export class SwarmiEngine {
         await this.publish()
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = cleanErrorMessage(error)
       for (const agent of state.agents) {
         if (agent.status === "queued" || agent.status === "working") {
           agent.status = "error"
           agent.error = message
+          const existing = this.details.get(state.runId)?.get(agent.id)
+          if (existing && (existing.status === "queued" || existing.status === "working")) {
+            existing.status = "error"
+            existing.error = message
+            existing.activity = "Error"
+            existing.finishedAt = Date.now()
+            if (existing.startedAt) existing.ms = Math.max(0, existing.finishedAt - existing.startedAt)
+            existing.log = [...(existing.log ?? []), { kind: "error", text: message }].slice(-MAX_LOG_ENTRIES)
+          }
           reports.push({ id: agent.id, status: "error", text: "", error: message })
         }
       }
@@ -499,6 +666,7 @@ export class SwarmiEngine {
       if (!sessionID) throw new Error("session.create returned no id")
       this.activeSessions.add(sessionID)
       agent.sessionID = sessionID
+      this.updateDetail(options.runId, agent.id, { startedAt: started })
       if (this.disposed) throw new Error("swarmi: plugin shut down during the review")
 
       await Promise.race([
@@ -514,11 +682,45 @@ export class SwarmiEngine {
       const text = lastAssistantText(messages)
       const verdict = parseVerdict(text)
       const ms = Date.now() - started
+      const snap = buildReviewerSnapshot(messages, {
+        startedAt: started,
+        directory: options.directory,
+        working: false,
+      })
+      const error = verdict === "APPROVE" || verdict === "BLOCK" ? undefined : "reviewer returned no VERDICT"
+      const status = verdict === "APPROVE" ? "approve" : verdict === "BLOCK" ? "block" : "error"
+      this.updateDetail(options.runId, agent.id, {
+        status,
+        report: snap.report || undefined,
+        tokens: snap.tokens,
+        cost: snap.cost,
+        steps: snap.steps,
+        log: snap.log,
+        finishedAt: Date.now(),
+        ms,
+        ...(status === "approve"
+          ? { activity: "Approved" }
+          : status === "block"
+            ? { activity: "Blocked — findings in the report below" }
+            : { activity: "Error", error }),
+      })
       if (verdict === "APPROVE") return { status: "approve", text, ms }
       if (verdict === "BLOCK") return { status: "block", text, ms }
-      return { status: "error", text, ms, error: "reviewer returned no VERDICT" }
+      return { status: "error", text, ms, error }
     } catch (error) {
       const ms = Date.now() - started
+      const message = cleanErrorMessage(error)
+      this.updateDetail(options.runId, agent.id, {
+        status: "error",
+        error: message,
+        activity: "Error",
+        finishedAt: Date.now(),
+        ms,
+      })
+      const failedDetail = this.details.get(options.runId)?.get(agent.id)
+      if (failedDetail) {
+        failedDetail.log = [...(failedDetail.log ?? []), { kind: "error", text: message }].slice(-MAX_LOG_ENTRIES)
+      }
       if (sessionID) {
         await settleWithin(() => this.ctx.session.interrupt({ sessionID }))
       }
@@ -526,7 +728,7 @@ export class SwarmiEngine {
         status: "error",
         text: "",
         ms,
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
       }
     } finally {
       if (timer) clearTimeout(timer)

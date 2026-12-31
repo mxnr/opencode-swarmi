@@ -44,6 +44,7 @@ function makeEnv(repoDir: string, options: Record<string, unknown> = {}) {
     created,
     prompts,
     removed,
+    waiters,
     ctx: null as any,
   }
   env.ctx = {
@@ -385,6 +386,11 @@ test("a stalled reviewer times out, is interrupted and removed", async () => {
     assert.deepEqual(outcome.state.failed, ["rv-correctness(MISSING)"])
     assert.match(outcome.summary, /timed out after 1s/)
     assert.equal(env.removed.length, 1)
+    const detail = await engine.getReviewer(outcome.state.runId, "rv-correctness")
+    assert.equal(detail?.status, "error")
+    assert.match(detail?.error ?? "", /timed out/)
+    assert.equal(typeof detail?.finishedAt, "number")
+    assert.ok(detail?.log?.some((entry) => entry.kind === "error"))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -450,6 +456,73 @@ test("custom reviewers run with their own instructions and can live in core", as
     // The custom reviewer also runs in the full gate.
     const full = await engine.review({ mode: "full" })
     assert.ok(full.state.agents.some((a) => a.id === "rv-docs"))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("getReviewer exposes terminal and live details and resolves reviewer aliases", async () => {
+  const dir = tempRepo()
+  try {
+    const env = makeEnv(dir)
+    env.behavior = { correctness: "BLOCK" }
+    const engine = new SwarmiEngine(env.ctx)
+    await engine.init()
+    const outcome = await engine.review({ mode: "only", only: ["rv-correctness"] })
+    const detail = await engine.getReviewer(outcome.state.runId, "rv-correctness")
+    assert.equal(detail?.status, "block")
+    assert.equal(detail?.id, "rv-correctness")
+    assert.match(detail?.report ?? "", /VERDICT: BLOCK/)
+    assert.equal(detail?.steps, 1)
+    assert.ok((detail?.log?.length ?? 0) >= 1)
+    assert.ok(detail?.log?.some((entry) => entry.kind === "text" && /VERDICT: BLOCK/.test(entry.text)))
+    const alias = await engine.getReviewer(outcome.state.runId, "correctness")
+    assert.equal(alias?.id, "rv-correctness")
+    assert.equal(await engine.getReviewer("r-missing", "rv-correctness"), null)
+    assert.equal(await engine.getReviewer(outcome.state.runId, "nope"), null)
+    assert.equal(await engine.getReviewer(outcome.state.runId, ""), null)
+    await engine.dispose()
+
+    // Live detail while the reviewer is waiting for its verdict.
+    const env2 = makeEnv(dir)
+    env2.holdWaits = true
+    env2.behavior = { correctness: "BLOCK" }
+    const engine2 = new SwarmiEngine(env2.ctx)
+    await engine2.init()
+    const running = engine2.review({ mode: "only", only: ["rv-correctness"] })
+    for (let i = 0; i < 100 && env2.waiters.size === 0; i++) await new Promise((r) => setTimeout(r, 10))
+    assert.equal(env2.waiters.size, 1)
+    const live = await engine2.getReviewer(running instanceof Promise ? engine2.getState()!.runId : "", "rv-correctness")
+    assert.equal(live?.status, "working")
+    assert.ok((live?.activity ?? "").length > 0)
+    for (const resolve of env2.waiters.values()) resolve()
+    await running
+    const done = await engine2.getReviewer(engine2.getState()!.runId, "rv-correctness")
+    assert.equal(done?.status, "block")
+    await engine2.dispose()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("getState/getStates keep the latest run per parent session", async () => {
+  const dir = tempRepo()
+  try {
+    const env = makeEnv(dir)
+    const engine = new SwarmiEngine(env.ctx)
+    await engine.init()
+    const first = await engine.review({ mode: "only", only: ["rv-correctness"], sessionID: "session-a" })
+    const v1 = engine.getStatesVersion()
+    const second = await engine.review({ mode: "only", only: ["rv-correctness"], sessionID: "session-b" })
+    const v2 = engine.getStatesVersion()
+    assert.notEqual(v1, v2)
+    assert.equal(engine.getState("session-a")?.runId, first.state.runId)
+    assert.equal(engine.getState("session-b")?.runId, second.state.runId)
+    assert.equal(engine.getState("missing"), null)
+    assert.equal(engine.getState()?.runId, second.state.runId)
+    assert.equal(engine.getStates()["session-a"]?.runId, first.state.runId)
+    assert.equal(engine.getStates()["session-b"]?.runId, second.state.runId)
+    await engine.dispose()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

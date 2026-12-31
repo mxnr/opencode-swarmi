@@ -39,6 +39,41 @@ interface PresetView {
   core: string[]
 }
 
+interface ReviewerTokens {
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+}
+
+interface ReviewerLogEntry {
+  at?: number
+  kind: string
+  text: string
+  state?: string
+}
+
+interface ReviewerDetail {
+  id: string
+  runId: string
+  name: string
+  title?: string
+  model?: string
+  status: string
+  startedAt?: number
+  finishedAt?: number
+  ms?: number
+  activity?: string
+  tokens?: ReviewerTokens
+  cost?: number
+  steps?: number
+  report?: string
+  error?: string
+  log?: ReviewerLogEntry[]
+}
+
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
 const GLYPH: Record<string, string> = {
@@ -62,16 +97,82 @@ const BADGE: Record<string, string> = {
   running: "accent",
 }
 
+const DETAIL_BADGE: Record<string, string> = {
+  queued: "neutral",
+  working: "accent",
+  approve: "success",
+  block: "danger",
+  error: "warning",
+}
+
+function fmtCount(value: number): string {
+  const n = Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+}
+
+function fmtDuration(ms: number): string {
+  const value = Number.isFinite(ms) ? Math.max(0, ms) : 0
+  if (value < 10_000) return `${(value / 1000).toFixed(1)}s`
+  const totalSeconds = Math.round(value / 1000)
+  if (totalSeconds < 60) return `${totalSeconds}s`
+  return `${Math.floor(totalSeconds / 60)}m ${String(totalSeconds % 60).padStart(2, "0")}s`
+}
+
+function fmtCost(cost: number): string {
+  if (!Number.isFinite(cost) || cost <= 0) return ""
+  const rounded4 = Math.round(cost * 10_000) / 10_000
+  if (rounded4 === 0) return ""
+  if (rounded4 < 0.01) return `$${rounded4.toFixed(4)}`
+  const rounded3 = Math.round(cost * 1000) / 1000
+  if (rounded3 < 1) return `$${rounded3.toFixed(3)}`
+  return `$${(Math.round(cost * 100) / 100).toFixed(2)}`
+}
+
+function detailLogStyle(entry: ReviewerLogEntry): { glyph: string; color: string; textColor: string } {
+  if (entry.kind === "tool") {
+    if (entry.state === "error") return { glyph: "✖", color: "status-danger", textColor: "status-danger" }
+    if (entry.state === "running") return { glyph: "…", color: "status-info", textColor: "text-base" }
+    return { glyph: "✔", color: "status-success", textColor: "text-base" }
+  }
+  if (entry.kind === "reasoning") return { glyph: "✧", color: "text-faint", textColor: "text-weak" }
+  if (entry.kind === "text") return { glyph: "›", color: "text-faint", textColor: "text-base" }
+  if (entry.kind === "prompt") return { glyph: "▶", color: "text-faint", textColor: "text-weak" }
+  if (entry.kind === "error") return { glyph: "✖", color: "status-danger", textColor: "status-danger" }
+  return { glyph: "•", color: "text-faint", textColor: "text-weak" }
+}
+
 export default plugin.defineWindow((ctx: any) => {
   const Server = ctx.GetService("Server")
   const Models = ctx.GetService("Models")
+  let Dialog: any = null
+  let dialogsReady = false
+  try {
+    Dialog = ctx.GetService("Dialog")
+  } catch {
+    Dialog = null
+  }
   // `changed` drives the live panel (and its spinner animation); `configChanged`
   // drives the settings page so progress ticks do not rebuild the settings rows.
   const changed = ctx.CreateSignal()
   const configChanged = ctx.CreateSignal()
+  const detailChanged = ctx.CreateSignal()
 
-  let state: StateView | null = null
+  let detail: ReviewerDetail | null = null
+  let detailRaw = ""
+  let detailError = ""
+  let detailErrorPolls = 0
+  let detailUnavailable = false
+  let detailMissingPolls = 0
+  let detailLoading = false
+  let detailViewer: { runId: string; reviewerId: string } | null = null
+  let detailSeq = 0
+  let detailInFlight = false
+  let lastDetailPoll = 0
+  let dialogOpenedAt = 0
+
+  let states: Record<string, StateView> = {}
   let stateRaw = ""
+  let stateVersion = ""
   let config: any = null
   let configRaw = ""
   let configError = ""
@@ -158,18 +259,46 @@ export default plugin.defineWindow((ctx: any) => {
 
   async function refreshState(): Promise<boolean> {
     try {
-      const res = await rpcWithTimeout("getState", {})
+      const res = await rpcWithTimeout("getStates", stateVersion ? { version: stateVersion } : {})
       const out = rpcOutput(res)
-      if (out && typeof out.state === "string" && out.state !== stateRaw) {
-        const parsed = JSON.parse(out.state)
-        stateRaw = out.state
-        state = parsed && typeof parsed === "object" ? (parsed as StateView) : null
-        return true
+      if (!out || typeof out.states !== "string") return false
+      const version = typeof out.version === "string" ? out.version : ""
+      if (out.states === "") {
+        if (version) stateVersion = version
+        return false
       }
+      if (out.states === stateRaw) {
+        if (version) stateVersion = version
+        return false
+      }
+      const parsed = JSON.parse(out.states)
+      stateRaw = out.states
+      if (version) stateVersion = version
+      states = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, StateView>) : {}
+      return true
     } catch {
       // Server plugin may be reloading.
     }
     return false
+  }
+
+  function stateFor(sessionID?: string): StateView | null {
+    if (sessionID === undefined) return null
+    return Object.hasOwn(states, sessionID) ? (states[sessionID] ?? null) : null
+  }
+
+  function latestState(): StateView | null {
+    let latest: StateView | null = null
+    let latestAt = -Infinity
+    for (const candidate of Object.values(states)) {
+      if (!candidate) continue
+      const at = candidate.finishedAt ?? candidate.startedAt ?? 0
+      if (at >= latestAt) {
+        latest = candidate
+        latestAt = at
+      }
+    }
+    return latest
   }
 
   type ConfigPatch = Record<string, any> | ((current: any) => Record<string, any> | null)
@@ -490,6 +619,117 @@ export default plugin.defineWindow((ctx: any) => {
     return mutateReviewer(current, { reviewers: { [current.id]: null } }, true)
   }
 
+  function resetDetailState(): void {
+    detailViewer = null
+    detail = null
+    detailRaw = ""
+    detailError = ""
+    detailErrorPolls = 0
+    detailUnavailable = false
+    detailMissingPolls = 0
+    detailLoading = false
+    detailSeq += 1
+    detailInFlight = false
+    detailChanged.Fire()
+  }
+
+  async function refreshDetail(): Promise<void> {
+    const viewer = detailViewer
+    if (!viewer || detailInFlight) return
+    const seq = ++detailSeq
+    detailInFlight = true
+    try {
+      const res = await rpcWithTimeout("getReviewer", { reviewerId: viewer.reviewerId, runId: viewer.runId }, 8000)
+      if (seq !== detailSeq || detailViewer !== viewer) return
+      const out = rpcOutput(res)
+      if (!out || typeof out.reviewer !== "string") {
+        const rawError = res?.error ?? res?.json?.error?.message ?? res?.json?.error
+        const message =
+          typeof rawError === "string" && rawError
+            ? rawError
+            : rawError && typeof rawError === "object" && typeof rawError.message === "string" && rawError.message
+              ? rawError.message
+              : `getReviewer failed (${res?.status ?? "?"})`
+        throw new Error(message)
+      }
+      const hadError = Boolean(detailError)
+      const wasLoading = detailLoading
+      let updated = false
+      if (out.reviewer !== detailRaw) {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(out.reviewer)
+        } catch {
+          throw new Error("getReviewer returned an invalid JSON payload")
+        }
+        detailRaw = out.reviewer
+        detail = parsed && typeof parsed === "object" ? (parsed as ReviewerDetail) : null
+        if (detail) {
+          detailUnavailable = false
+          detailMissingPolls = 0
+        } else {
+          detailUnavailable = true
+          detailMissingPolls += 1
+        }
+        updated = true
+      } else {
+        if (detailUnavailable) detailMissingPolls += 1
+        // A live working snapshot carries no ticking clock; refresh only the clock, not the log tree.
+        if (detail && (detail.status === "working" || detail.status === "queued")) updated = true
+      }
+      if (detailError || detailErrorPolls > 0) {
+        detailError = ""
+        detailErrorPolls = 0
+        updated = true
+      }
+      if (wasLoading) {
+        detailLoading = false
+        updated = true
+      }
+      if (updated || hadError) detailChanged.Fire()
+    } catch (error: any) {
+      if (seq !== detailSeq || detailViewer !== viewer) return
+      detailError = error?.message ?? String(error)
+      detailErrorPolls += 1
+      detailLoading = false
+      detailChanged.Fire()
+    } finally {
+      if (seq === detailSeq) detailInFlight = false
+    }
+  }
+
+  function shouldPollDetail(): boolean {
+    if (!detailViewer || detailInFlight) return false
+    if (detailUnavailable && detailMissingPolls >= 4) return false
+    if (detailError && detailErrorPolls >= 4) return false
+    if (detailUnavailable || detailError) return true
+    if (!detail) return detailLoading
+    return detail.status === "working" || detail.status === "queued"
+  }
+
+  function openReviewerDetail(reviewerId: string, runId: string): void {
+    if (!Dialog || typeof Dialog.Open !== "function" || !dialogsReady) return
+    detailViewer = { runId, reviewerId }
+    detail = null
+    detailRaw = ""
+    detailError = ""
+    detailErrorPolls = 0
+    detailUnavailable = false
+    detailMissingPolls = 0
+    detailLoading = true
+    detailSeq += 1
+    detailInFlight = false
+    detailChanged.Fire()
+    dialogOpenedAt = Date.now()
+    try {
+      Dialog.Open("reviewer", detailViewer)
+    } catch {
+      resetDetailState()
+      return
+    }
+    void refreshDetail()
+  }
+
   task.spawn(async () => {
     await refreshState()
     await refreshConfig()
@@ -499,8 +739,30 @@ export default plugin.defineWindow((ctx: any) => {
     while (!task.signal.aborted) {
       const before = stateRaw
       await refreshState()
-      const running = state?.status === "running"
+      const detailLive = detail?.status === "working" || detail?.status === "queued"
+      const running = Object.values(states).some((candidate) => candidate?.status === "running") || detailLive
       if (running) tick = (tick + 1) % SPIN.length
+      if (detailViewer) {
+        let dialogOpen = true
+        if (!Dialog) dialogOpen = false
+        else if (typeof Dialog.IsOpen === "function") {
+          try {
+            dialogOpen = !!Dialog.IsOpen("reviewer") || Date.now() - dialogOpenedAt < 1500
+          } catch {
+            dialogOpen = true
+          }
+        }
+        if (!dialogOpen) {
+          resetDetailState()
+        } else {
+          const now = Date.now()
+          const interval = detailError || detailUnavailable ? 4000 : detailLive ? 450 : 1200
+          if (shouldPollDetail() && now - lastDetailPoll >= interval) {
+            lastDetailPoll = now
+            void refreshDetail()
+          }
+        }
+      }
       if (Date.now() - lastConfigPoll > 10_000) {
         await refreshConfig()
         // Keep retrying while presets are unavailable so the settings page recovers after a reload.
@@ -511,15 +773,24 @@ export default plugin.defineWindow((ctx: any) => {
     }
   })
 
-  function panel(view: any): any {
-    return view.Memo("swarmi.panel", `${changed.Version()}`, () => {
-      if (!state) {
+  function panel(view: any, props?: any): any {
+    // Desktop PanelProps uses `sessionId` (camelCase); accept `sessionID` too for host variants.
+    const hasSessionProp = typeof props?.sessionId === "string" || typeof props?.sessionID === "string"
+    const sessionID =
+      typeof props?.sessionId === "string"
+        ? props.sessionId
+        : typeof props?.sessionID === "string"
+          ? props.sessionID
+          : ""
+    return view.Memo("swarmi.panel", `${changed.Version()}:${sessionID}`, () => {
+      const st = hasSessionProp ? stateFor(sessionID) : latestState()
+      if (!st) {
         return ui.col({ gap: 8, pad: 12, w: "full" }, [
           ui.row({ gap: 6, align: "center" }, [
             ui.text("SWARMI", { weight: "bold", color: "text-strong" }),
             ui.text("reviewer fleet", { size: 12, color: "text-weak" }),
           ]),
-          ui.text("No review run yet.", { color: "text-weak" }),
+          ui.text(hasSessionProp ? "No review run in this session yet." : "No review run yet.", { color: "text-weak" }),
           ui.text("Run /swarmi <task> in a session, or let the agent call the swarmi_review tool.", {
             color: "text-faint",
             size: 12,
@@ -529,7 +800,6 @@ export default plugin.defineWindow((ctx: any) => {
       }
 
       const nodes: any[] = []
-      const st = state
       const statusLabel = st.status === "running" ? "RUNNING" : st.status === "passed" ? "PASSED" : "FAILED"
       nodes.push(
         ui.row({ w: "full", align: "center", gap: 6 }, [
@@ -556,6 +826,7 @@ export default plugin.defineWindow((ctx: any) => {
           }),
         )
       }
+      const clickable = dialogsReady && !!Dialog && typeof Dialog.Open === "function"
       for (const agent of st.agents ?? []) {
         const working = agent.status === "working"
         const glyph = working ? SPIN[tick % SPIN.length] : GLYPH[agent.status] ?? "○"
@@ -563,6 +834,7 @@ export default plugin.defineWindow((ctx: any) => {
         nodes.push(
           ui.frame(
             {
+              key: `swarmi.agent.${agent.id}`,
               direction: "row",
               w: "full",
               px: 10,
@@ -571,6 +843,17 @@ export default plugin.defineWindow((ctx: any) => {
               align: "center",
               fill: "surface-1",
               radius: 8,
+              ...(clickable
+                ? {
+                    role: "button",
+                    label: `Open details for ${agent.name ?? agent.id}`,
+                    help: "Tokens, live activity, report and log",
+                    cursor: "pointer",
+                    hover: "surface-hover",
+                    press: "surface-press",
+                    onPress: view.Handler(() => openReviewerDetail(agent.id, st.runId)),
+                  }
+                : {}),
             },
             [
               ui.text("🤖", { size: 14 }),
@@ -583,9 +866,13 @@ export default plugin.defineWindow((ctx: any) => {
               ...(agent.ms !== undefined
                 ? [ui.text(`${(agent.ms / 1000).toFixed(0)}s`, { size: 11, color: "text-faint", mono: true })]
                 : []),
+              ...(clickable ? [ui.text("›", { size: 12, color: "text-faint" })] : []),
             ],
           ) as any,
         )
+      }
+      if (clickable && (st.agents ?? []).length > 0) {
+        nodes.push(ui.text("Click a robot to inspect its tokens, live activity and log.", { size: 11, color: "text-faint" }))
       }
       return ui.col({ gap: 8, pad: 12, w: "full" }, nodes)
     })
@@ -878,6 +1165,182 @@ export default plugin.defineWindow((ctx: any) => {
     ) as any
   }
 
+  function detailDialog(view: any): any {
+    const changedVersion = detailChanged.Version()
+    const d = detail
+    const viewer = detailViewer
+    const heading = d?.name ?? viewer?.reviewerId ?? "Reviewer"
+    const descParts: string[] = []
+    if (d?.title) descParts.push(d.title)
+    if (d?.model) descParts.push(d.model)
+    const nodes: any[] = [
+      ui.dialogHeader({
+        title: `🤖 ${heading}`,
+        description: descParts.length > 0 ? descParts.join(" · ") : undefined,
+      }),
+    ]
+    const closeButton = (key: string) =>
+      ui.button({
+        key,
+        text: "Close",
+        size: "small",
+        variant: "ghost",
+        onPress: view.Handler(() => {
+          try {
+            if (Dialog && typeof Dialog.Close === "function") Dialog.Close()
+          } catch {}
+          resetDetailState()
+        }),
+      })
+    if (!d) {
+      nodes.push(
+        ui.text(
+          detailError
+            ? `Could not load reviewer details: ${detailError}`
+            : detailLoading
+              ? "Loading reviewer details…"
+              : "Reviewer details are not available for this run.",
+          { size: 12, color: detailError ? "status-danger" : "text-weak", wrap: true },
+        ),
+      )
+      nodes.push(ui.row({ w: "full", justify: "end" }, [closeButton("swarmi.detail.close.empty")]))
+      return ui.col({ gap: 10, pad: 16, w: "full", h: "full" }, nodes)
+    }
+    if (detailError) {
+      nodes.push(
+        ui.text(`Update failed — showing last known details: ${detailError}`, {
+          size: 11,
+          color: "status-warning",
+          wrap: true,
+        }),
+      )
+    }
+    const working = d.status === "working" || d.status === "queued"
+    const statusLabel =
+      d.status === "working"
+        ? "RUNNING"
+        : d.status === "approve"
+          ? "APPROVED"
+          : d.status === "block"
+            ? "BLOCKED"
+            : d.status === "error"
+              ? "MISSING"
+              : "QUEUED"
+    const activity = working
+      ? d.activity || (d.status === "queued" ? "Waiting for a free slot…" : "Working…")
+      : d.status === "approve"
+        ? "Approved"
+        : d.status === "block"
+          ? "Blocked — findings in the report below"
+          : d.error || "Error"
+    const elapsedMs =
+      d.ms !== undefined && d.ms !== null
+        ? d.ms
+        : working && d.startedAt
+          ? Math.max(0, Date.now() - d.startedAt)
+          : d.startedAt && d.finishedAt
+            ? Math.max(0, d.finishedAt - d.startedAt)
+            : undefined
+    nodes.push(
+      ui.row({ gap: 8, align: "center", wrap: true }, [
+        ui.badge({ text: statusLabel, variant: DETAIL_BADGE[d.status] ?? "neutral" } as any),
+        ui.text(activity, {
+          size: 13,
+          color: (working ? "status-info" : COLOR[d.status] ?? "text-weak") as any,
+          wrap: true,
+          grow: 1,
+        }),
+        ui.text(elapsedMs !== undefined ? fmtDuration(elapsedMs) : "", {
+          size: 11,
+          color: "text-faint",
+          mono: true,
+        }),
+      ]),
+    )
+    const t = d.tokens ?? { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+    nodes.push(
+      ui.frame(
+        { direction: "col", w: "full", px: 12, py: 10, gap: 6, fill: "surface-1", radius: 8 },
+        [
+          ui.row({ gap: 8, align: "center", wrap: true }, [
+            ui.text("Tokens", { size: 11, color: "text-faint" }),
+            ui.text(fmtCount(t.total), { size: 18, weight: "bold", color: "text-strong", mono: true }),
+            ...((d.cost ?? 0) > 0 ? [ui.text(`· ${fmtCost(d.cost ?? 0)}`, { size: 12, color: "text-weak", mono: true })] : []),
+            ui.text(`· ${d.steps ?? 0} model step${(d.steps ?? 0) === 1 ? "" : "s"}`, {
+              size: 11,
+              color: "text-faint",
+            }),
+          ]),
+          ui.text(
+            `input ${fmtCount(t.input)} · output ${fmtCount(t.output)} · reasoning ${fmtCount(t.reasoning)} · cache read ${fmtCount(t.cacheRead)} · cache write ${fmtCount(t.cacheWrite)}`,
+            { size: 11, color: "text-weak", mono: true, wrap: true },
+          ),
+        ],
+      ) as any,
+    )
+    if (d.error) {
+      nodes.push(
+        ui.frame(
+          { direction: "col", w: "full", px: 12, py: 8, gap: 4, fill: "status-danger-bg", radius: 8 },
+          [ui.text(d.error, { size: 12, color: "status-danger", wrap: true })],
+        ) as any,
+      )
+    }
+    nodes.push(
+      view.Memo("swarmi.detail.body", `${changedVersion}`, () => {
+        const scrolled: any[] = []
+        if (d.report) {
+          scrolled.push(ui.text("Report", { size: 11, weight: "semibold", color: "text-weak" }))
+          scrolled.push(ui.text(d.report, { size: 12, color: "text-base", wrap: true }))
+        }
+        scrolled.push(ui.text("Activity log", { size: 11, weight: "semibold", color: "text-weak" }))
+        const log = Array.isArray(d.log) ? d.log : []
+        if (log.length === 0) {
+          scrolled.push(
+            ui.text(
+              working
+                ? d.status === "queued"
+                  ? "Waiting for a free slot — no activity yet."
+                  : "Waiting for the first activity…"
+                : "No activity recorded.",
+              { size: 12, color: "text-faint", wrap: true },
+            ),
+          )
+        } else {
+          for (let i = 0; i < log.length; i++) {
+            const entry = log[i]!
+            const style = detailLogStyle(entry)
+            const timeLabel = entry.at !== undefined && entry.at !== null ? `+${(entry.at / 1000).toFixed(1)}s` : ""
+            scrolled.push(
+              ui.row({ key: `swarmi.detail.log.${i}`, gap: 8, w: "full", align: "start" }, [
+                ui.text(timeLabel, { size: 10, color: "text-faint", mono: true, w: 44 }),
+                ui.text(style.glyph, { size: 12, color: style.color as any }),
+                ui.text(entry.text ?? "", { size: 12, color: style.textColor as any, wrap: true, grow: 1 }),
+              ]) as any,
+            )
+          }
+        }
+        return ui.col({ gap: 8, w: "full", grow: 1, minH: 0, scrollY: true }, scrolled)
+      }),
+    )
+    nodes.push(
+      ui.row({ w: "full", justify: "end", align: "center", gap: 8 }, [
+        ui.text(
+          detailError
+            ? detailErrorPolls >= 4
+              ? "Update failed — stopped retrying; reopen the dialog to try again"
+              : "Update failed — retrying while the dialog is open"
+            : working
+              ? "Live — updates while the reviewer is running"
+              : "",
+          { size: 11, color: detailError ? "status-warning" : "text-faint", grow: 1 },
+        ),
+        closeButton("swarmi.detail.close"),
+      ]),
+    )
+    return ui.col({ gap: 12, pad: 16, w: "full", h: "full" }, nodes)
+  }
+
   ctx.AddPanel({
     id: "swarmi",
     title: "Swarmi",
@@ -886,7 +1349,7 @@ export default plugin.defineWindow((ctx: any) => {
     order: 20,
     width: 340,
     mobile: { title: "Swarmi", order: 20, kind: "tab" },
-    render: (view: any) => panel(view),
+    render: (view: any, props: any) => panel(view, props),
   })
 
   ctx.AddSettingsPage({
@@ -896,4 +1359,19 @@ export default plugin.defineWindow((ctx: any) => {
     icon: "swarmi:robot",
     render: (view: any) => settings(view),
   })
+
+  if (ctx && typeof ctx.AddDialog === "function") {
+    try {
+      ctx.AddDialog({
+        id: "reviewer",
+        title: "Reviewer details",
+        size: "large",
+        render: (view: any) => detailDialog(view),
+        onDismiss: () => resetDetailState(),
+      })
+      dialogsReady = true
+    } catch {
+      // Older hosts may not support dialogs; the panel and settings still work.
+    }
+  }
 })

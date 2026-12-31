@@ -1,6 +1,6 @@
 id = "swarmi"
 name = "Swarmi"
-version = "0.1.0"
+version = "0.1.1"
 contract = "1.22"
 entry = "init.ts"
 description = "Reviewer fleet status in the session side panel and reviewer settings"

@@ -18,7 +18,36 @@ const textOut = (key: string) =>
 export const SwarmiRpc = Rpc.define({
   id: "swarmi",
   methods: {
-    getState: { input: empty, output: textOut("state") },
+    getState: {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" } },
+        additionalProperties: false,
+      },
+      output: textOut("state"),
+    },
+    getStates: {
+      input: {
+        type: "object",
+        properties: { version: { type: "string" } },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { states: { type: "string" }, version: { type: "string" } },
+        required: ["states", "version"],
+        additionalProperties: false,
+      },
+    },
+    getReviewer: {
+      input: {
+        type: "object",
+        properties: { runId: { type: "string" }, reviewerId: { type: "string" } },
+        required: ["reviewerId"],
+        additionalProperties: false,
+      },
+      output: textOut("reviewer"),
+    },
     getConfig: { input: empty, output: textOut("config") },
     listPresets: { input: empty, output: textOut("presets") },
     applyPreset: {
