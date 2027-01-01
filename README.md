@@ -133,23 +133,24 @@ opencode api POST /api/rpc/swarmi/setConfig --data '{"input":{"config":"{\"revie
 
 ## RPC
 
-`swarmi` contract (JSON-string payloads): `getState {}`, `getConfig {}`, `setConfig {config}`, `listPresets {}`, `applyPreset {id}`, `review {mode, only?, focus?, sessionID?, directory?}`, event `changed {version}`.
+`swarmi` contract (JSON-string payloads): `getState {sessionID?}`, `getStates {version?}`, `getReviewer {runId?, reviewerId}`, `getConfig {}`, `setConfig {config}`, `listPresets {}`, `applyPreset {id}`, `review {mode, only?, focus?, sessionID?, directory?}`, event `changed {version}`. `getStates` returns `states: ""` when the caller already has that version; `getState`/`getStates` payloads add enabled reviewers that did not take part in the latest run as `ignore`.
 
 ```bash
 opencode api POST /api/rpc/swarmi/review --data '{"input":{"mode":"core","directory":"/path/to/repo"}}'
 opencode api POST /api/rpc/swarmi/applyPreset --data '{"input":{"id":"security"}}'
+opencode api POST /api/rpc/swarmi/getStates --data '{"input":{}}'
 ```
 
 ## Development
 
 ```bash
 git clone https://github.com/mxnr/opencode-swarmi && ln -s "$PWD/opencode-swarmi" ~/.config/opencode/plugins/swarmi
-npm test   # Node 22.7+, no deps: reviewers, presets, config, changes, workflow, engine
+npm test   # Node 22.7+, no deps: reviewers, presets, config, changes, detail, state, workflow, engine
 ```
 
-No build step; OpenCode reloads `~/.config/opencode/plugins/` on change. Log: `~/.local/share/opencode/log/opencode.log`.
+No build step; OpenCode reloads `~/.config/opencode/plugins/` on change. Log: `~/.local/share/opencode/log/opencode.log`. CI runs `npm test` on pushes and pull requests.
 
-`src/` — `index.ts` (RPC, `/swarmi`, tool) · `engine.ts` · `changes.ts` · `reviewers.ts` · `presets.ts` · `config.ts` · `workflow.ts` · `rpc.ts` · `state.ts` · `tui.tsx`; `gui/` — `plugin.toml`, `init.ts`, `icons/`; `tests/`, `docs/`.
+`src/` — `index.ts` (RPC, `/swarmi`, tool) · `engine.ts` · `changes.ts` · `detail.ts` · `reviewers.ts` · `presets.ts` · `config.ts` · `workflow.ts` · `rpc.ts` · `state.ts` · `tui.tsx`; `gui/` — `plugin.toml`, `init.ts`, `icons/`; `tests/`, `docs/`.
 
 ## License
 
