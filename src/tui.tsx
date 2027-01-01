@@ -693,7 +693,7 @@ export default Plugin.define({
           }
         } else {
           const current = typeof cfg?.timeoutMs === "number" ? cfg.timeoutMs : 300_000
-          const currentSeconds = Math.max(1, Math.round(current / 1000))
+          const currentSeconds = Math.max(0.001, current / 1000)
           const secondsList = [30, 60, 120, 300, 600, 900, 1800]
           if (!secondsList.includes(currentSeconds)) secondsList.push(currentSeconds)
           secondsList.sort((a, b) => a - b)
@@ -702,7 +702,7 @@ export default Plugin.define({
             options: secondsList.map((seconds) => ({
               title: seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`,
               value: String(seconds),
-              description: `${seconds} seconds per reviewer${seconds * 1000 === current ? " · current" : ""}`,
+              description: `${seconds} seconds per reviewer${Math.round(seconds * 1000) === Math.round(current) ? " · current" : ""}`,
             })),
           })
           if (!pick) return null

@@ -977,14 +977,16 @@ export default plugin.defineWindow((ctx: any) => {
       const ratio = typeof config.minApproveRatio === "number" ? config.minApproveRatio : 0.8
       const parallel = typeof config.parallel === "number" ? config.parallel : 4
       const timeoutMs = typeof config.timeoutMs === "number" ? config.timeoutMs : 300_000
-      const timeoutSeconds = Math.max(1, Math.round(timeoutMs / 1000))
+      const timeoutSeconds = timeoutMs / 1000
+      const timeoutLabel = (seconds: number) =>
+        seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`
       const timeoutValues = [30, 60, 120, 300, 600, 900, 1800]
       const timeoutOptions: any[] = timeoutValues.map((seconds) => ({
         value: String(seconds),
-        label: seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`,
+        label: timeoutLabel(seconds),
       }))
       if (!timeoutValues.includes(timeoutSeconds)) {
-        timeoutOptions.push({ value: String(timeoutSeconds), label: `${timeoutSeconds} s` })
+        timeoutOptions.push({ value: String(timeoutSeconds), label: `${timeoutLabel(timeoutSeconds)} (current)` })
       }
       const defaultModel = config.defaultModel
       const defaultModelValue =
