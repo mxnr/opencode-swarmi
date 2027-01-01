@@ -491,6 +491,18 @@ export default Plugin.define({
       }
     }
 
+    /** Extract the server's error message from an RPC response, falling back to a generic one. */
+    function rpcError(res: any, fallback: string): Error {
+      const raw = res?.error ?? res?.json?.error?.message ?? res?.json?.error
+      const message =
+        typeof raw === "string" && raw.trim()
+          ? raw
+          : raw && typeof raw === "object" && typeof raw.message === "string" && raw.message.trim()
+            ? raw.message
+            : fallback
+      return new Error(message)
+    }
+
     async function loadReviewerDetail(
       reviewerId: string,
       runId: string,
@@ -498,8 +510,7 @@ export default Plugin.define({
       const res: any = await callWithTimeout(() => rpc.getReviewer({ reviewerId, runId }), 8000)
       if (!res) throw new Error("request timed out")
       if (typeof res.reviewer !== "string") {
-        const rawError = res?.json?.error ?? res?.error
-        throw new Error(typeof rawError === "string" ? rawError : `getReviewer failed (${res?.status ?? "?"})`)
+        throw rpcError(res, `getReviewer failed (${res?.status ?? "?"})`)
       }
       const raw = res.reviewer
       let parsed: unknown = null
@@ -582,6 +593,7 @@ export default Plugin.define({
       try {
         const res: any = await callWithTimeout(() => rpc.setConfig({ config: JSON.stringify(patch) }))
         if (!res) throw new Error("request timed out")
+        if (typeof res.config !== "string") throw rpcError(res, `setConfig failed (${res?.status ?? "?"})`)
         context.ui.toast.show({ message: "Swarmi: configuration saved", variant: "success" })
         void refresh()
         return true
@@ -598,6 +610,7 @@ export default Plugin.define({
       try {
         const res: any = await callWithTimeout(() => rpc.getConfig({}))
         if (!res) throw new Error("request timed out")
+        if (typeof res.config !== "string") throw rpcError(res, `getConfig failed (${res?.status ?? "?"})`)
         return JSON.parse(res.config)
       } catch (error) {
         context.ui.toast.show({
@@ -1185,6 +1198,7 @@ export default Plugin.define({
               try {
                 const res: any = await callWithTimeout(() => rpc.listPresets({}))
                 if (!res) throw new Error("request timed out")
+                if (typeof res.presets !== "string") throw rpcError(res, `listPresets failed (${res?.status ?? "?"})`)
                 presets = JSON.parse(res.presets)
               } catch (error) {
                 context.ui.toast.show({
@@ -1207,7 +1221,9 @@ export default Plugin.define({
             try {
               const res: any = await callWithTimeout(() => rpc.applyPreset({ id }))
               if (!res) throw new Error("request timed out")
+              if (typeof res.config !== "string") throw rpcError(res, `applyPreset failed (${res?.status ?? "?"})`)
               context.ui.toast.show({ message: `Swarmi: preset "${id}" applied`, variant: "success" })
+              void refresh()
             } catch (error) {
               context.ui.toast.show({
                 message: `Swarmi: preset "${id}" failed — ${error instanceof Error ? error.message : String(error)}`,
